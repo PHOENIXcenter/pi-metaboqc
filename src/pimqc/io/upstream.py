@@ -153,7 +153,14 @@ def _project_csv(path, identifier):
                 raise ValueError(f"Missing sample ID column: {identifier}")
             key = header.index(identifier)
         source.seek(0)
-        frame = pd.read_csv(source, converters={key: str})
+        frame = pd.read_csv(source)
+        # Read identifiers separately so literal values such as "NA" remain
+        # text while pandas keeps its normal missing-value inference elsewhere.
+        source.seek(0)
+        identifiers = pd.read_csv(
+            source, usecols=[key], dtype=str, keep_default_na=False
+        ).iloc[:, 0]
+        frame.isetitem(key, identifiers.to_numpy())
     if not isinstance(frame.index, pd.RangeIndex):
         raise ValueError(f"More values than column headings in {path}.")
     _check_ids(frame.iloc[:, key], identifier or "Feature ID")

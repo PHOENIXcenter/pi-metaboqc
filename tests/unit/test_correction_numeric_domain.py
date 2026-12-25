@@ -154,7 +154,10 @@ def test_unsupported_batch_is_preserved_but_excluded_from_metrics(monkeypatch):
     monkeypatch.setattr(analysis, "RegressionCorrector", Provider)
     supported = _supported_dataset()
     extra = supported.intensity.copy()
-    extra.columns = [f"extra_{x}" for x in extra.columns]
+    extra.columns = pd.Index(
+        [f"extra_{x}" for x in extra.columns],
+        name=supported.intensity.columns.name,
+    )
     # An unsupported batch with deliberately different QC dispersion.
     extra *= np.arange(1, extra.shape[1] + 1) ** 3
     metadata = supported.sample_metadata.copy()
