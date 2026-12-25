@@ -12,6 +12,7 @@ import importlib
 import importlib.metadata
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -26,6 +27,15 @@ import pandas as pd
 from loguru import logger
 
 _R_LOCK = threading.RLock()
+_R_ENVIRONMENT: tuple[str, str, str, str] | None = None
+
+
+def _runtime_environment() -> tuple[str, str, str, str]:
+    """Settings that must be chosen before initializing embedded R."""
+    return tuple(
+        os.environ.get(key, "")
+        for key in ("R_HOME", "R_LIBS", "R_LIBS_USER", "R_LIBS_SITE")
+    )
 
 
 class RBackendError(RuntimeError):
@@ -34,6 +44,12 @@ class RBackendError(RuntimeError):
 
 class RBackendUnavailable(RBackendError):
     """R, rpy2, or a required original R package is unavailable."""
+
+
+class RImputationFitError(RBackendError):
+    """A validated imputation input could not be fitted by the original
+    package.
+    """
 
 
 @contextmanager
@@ -69,10 +85,29 @@ def _load_r() -> Any:
             "R implementations must run on the main Python thread; "
             "disable threaded candidate execution."
         )
+    global _R_ENVIRONMENT
     try:
         _configure_r_environment()
+        environment = _runtime_environment()
+        if _R_ENVIRONMENT is not None and environment != _R_ENVIRONMENT:
+            raise RBackendUnavailable(
+                "R environment changed after embedded R initialization. "
+                "Restart the Python process/notebook kernel and set R_HOME "
+                "and R_LIBS* before the first R call."
+            )
         with _quiet_r_console():
-            return importlib.import_module("rpy2.robjects")
+            ro = importlib.import_module("rpy2.robjects")
+            actual = str(ro.r("R.home()")[0])
+            if os.path.normcase(os.path.realpath(actual)) != os.path.normcase(
+                os.path.realpath(os.environ["R_HOME"])
+            ):
+                raise RBackendUnavailable(
+                    f"Embedded R is {actual}, but R_HOME is "
+                    f"{os.environ['R_HOME']}. "
+                    "Restart the kernel before changing the R installation."
+                )
+            _R_ENVIRONMENT = _runtime_environment()
+            return ro
     except RBackendUnavailable:
         raise
     except Exception as exc:
@@ -168,6 +203,7 @@ def check_r_environment(packages: tuple[str, ...] = ()) -> dict[str, Any]:
             with _quiet_r_console():
                 report["r_version"] = str(ro.r("R.version.string")[0])
                 report["r_home"] = str(ro.r("R.home()")[0])
+                report["library_paths"] = list(map(str, ro.r(".libPaths()")))
                 inspect = ro.r(
                     "function(pkg) { "
                     "if (!requireNamespace(pkg, quietly=TRUE)) return(''); "
@@ -184,11 +220,54 @@ def check_r_environment(packages: tuple[str, ...] = ()) -> dict[str, Any]:
                         "version": version or None,
                         "warnings": warnings,
                     }
+                    if version:
+                        report["packages"][package]["path"] = str(
+                            ro.r(
+                                "function(pkg) "
+                                "getNamespaceInfo(asNamespace(pkg), 'path')"
+                            )(package)[0]
+                        )
             report["available"] = all(
                 item["available"] for item in report["packages"].values()
             )
         except Exception as exc:
             report["error"] = str(exc)
+    return report
+
+
+def require_r_functions(
+    requirements: Mapping[str, tuple[str, ...]],
+) -> dict[str, Any]:
+    """Fail before fitting when the resolved package lacks the required API.
+
+    Inspect the loaded namespace, not another installed copy. This detects
+    e.g. an older statTarget hiding an installation that provides REGfit.
+    No package installation or search-path mutation is performed.
+    """
+    report = check_r_environment(tuple(requirements))
+    if not report["available"]:
+        raise RBackendUnavailable(
+            str(report.get("error") or report["packages"])
+        )
+    with _R_LOCK:
+        ro = _load_r()
+        inspect = ro.r(
+            "function(pkg, fun) exists(fun, envir=asNamespace(pkg), "
+            "inherits=FALSE) && is.function(get(fun, envir=asNamespace(pkg)))"
+        )
+        for package, functions in requirements.items():
+            detail = report["packages"][package]
+            for function in functions:
+                if not bool(inspect(package, function)[0]):
+                    raise RBackendUnavailable(
+                        f"R package {package} {detail['version']} at "
+                        f"{detail['path']} "
+                        f"does not provide {function}. Check .libPaths() for "
+                        "an older "
+                        "installation shadowing the intended package; "
+                        "restart the kernel "
+                        "after correcting the environment."
+                    )
     return report
 
 
@@ -224,6 +303,8 @@ _CAPTURE_CONDITIONS = """
 function(fun, ...) {
     warnings <- character()
     error <- character()
+    error_call <- character()
+    unavailable <- FALSE
     value <- tryCatch(withCallingHandlers(fun(...),
         warning=function(w) {
             warnings <<- c(warnings, conditionMessage(w))
@@ -232,15 +313,20 @@ function(fun, ...) {
         message=function(m) invokeRestart("muffleMessage")
     ), error=function(e) {
         error <<- conditionMessage(e)
+        unavailable <<- inherits(e, "pimqc_backend_unavailable")
+        call <- conditionCall(e)
+        if (!is.null(call))
+            error_call <<- paste(deparse(call[[1L]]), collapse="")
         NULL
     })
-    list(value=value, warnings=warnings, error=error)
+    list(value=value, warnings=warnings, error=error,
+        error_call=error_call, unavailable=unavailable)
 }
 """
 
 
 def _read_r_conditions(
-    captured: Any, context: str
+    captured: Any, context: str, *, imputation_method: str | None = None
 ) -> tuple[Any, list[str]]:
     """Keep original warnings in provenance and report them through loguru."""
     warnings = list(captured.rx2("warnings"))
@@ -253,6 +339,51 @@ def _read_r_conditions(
         )
     errors = list(captured.rx2("error"))
     if errors:
+        if bool(captured.rx2("unavailable")[0]):
+            raise RBackendUnavailable(f"R {context} failed: {errors[0]}")
+        if imputation_method in {"BPCA", "QRILC", "RF"}:
+            # Capture the originating R call. Unknown package errors, missing
+            # functions, adapter errors and bridge failures remain hard errors.
+            calls = list(captured.rx2("error_call"))
+            origin = calls[0].split("::")[-1] if calls else ""
+            # A call to a numerical routine can also fail on invalid adapter
+            # arguments, so require a matching data-dependent condition too.
+            fit_conditions = {
+                "BPCA": {
+                    "solve.default": (
+                        r"computationally singular|"
+                        r"exactly singular"
+                    ),
+                    "svd": r"infinite or missing values|did not converge",
+                    "La.svd": r"did not converge|error code [1-9]",
+                    "eigen": r"infinite or missing values",
+                    "chol.default": r"not positive definite",
+                    "pca": r"^Invalid data format\.",
+                },
+                "QRILC": {
+                    "lm.fit": r"0 \(non-NA\) cases|NA/NaN/Inf in '[xy]'",
+                    "checkTmvArgs": (
+                        r"contains NA|positive definite|"
+                        r"positive semi-definite"
+                    ),
+                    "chol.default": r"not positive definite",
+                },
+                "RF": {
+                    "ranger": (
+                        r"no observations|no non-missing observations|not "
+                        r"enough observations"
+                    ),
+                    "rangerCpp": (
+                        r"no observations|no non-missing observations|not "
+                        r"enough observations"
+                    ),
+                },
+            }
+            pattern = fit_conditions[imputation_method].get(origin)
+            if pattern and re.search(pattern, errors[0], re.IGNORECASE):
+                raise RImputationFitError(
+                    f"R {context} failed in {origin}: {errors[0]}"
+                )
         raise RBackendError(f"R {context} failed: {errors[0]}")
     return captured.rx2("value"), warnings
 
@@ -271,7 +402,10 @@ function(fun, mat, params, seed, package) {
         }
     }, add=TRUE)
     if (!requireNamespace(package, quietly=TRUE)) {
-        stop(paste("Required R package is unavailable:", package))
+        cond <- simpleError(paste(
+            "Required R package is unavailable:", package))
+        class(cond) <- c("pimqc_backend_unavailable", class(cond))
+        stop(cond)
     }
     if (!is.null(seed)) {
         RNGkind("Mersenne-Twister", "Inversion", "Rejection")
@@ -290,6 +424,7 @@ function(fun, mat, params, seed, package) {
     source <- source[!vapply(source, is.null, logical(1))]
     list(data=result, diagnostics=attr(result, "pimqc_diagnostics"),
          rng_kind=RNGkind(),
+         package_path=getNamespaceInfo(asNamespace(package), "path"),
          package_source=source,
          package_version=as.character(utils::packageVersion(package)))
 }
@@ -415,7 +550,7 @@ def run_r_function(
                     package,
                 )
                 output, warnings = _read_r_conditions(
-                    captured, f"{method} ({function})"
+                    captured, f"{method} ({function})", imputation_method=method
                 )
                 result = np.asarray(output.rx2("data"), dtype=float).copy()
                 source = output.rx2("package_source")
@@ -426,6 +561,7 @@ def run_r_function(
                     "rpy2_version": _rpy2_version(),
                     "package": package,
                     "package_version": str(output.rx2("package_version")[0]),
+                    "package_path": str(output.rx2("package_path")[0]),
                     "package_source": {
                         str(name): str(value[0])
                         for name, value in zip(source.names, source)
@@ -437,9 +573,7 @@ def run_r_function(
                     "warnings": warnings,
                     "transforms": list(transforms),
                 }
-                diagnostics = _diagnostics_to_python(
-                    output.rx2("diagnostics")
-                )
+                diagnostics = _diagnostics_to_python(output.rx2("diagnostics"))
                 if diagnostics is not None:
                     provenance["diagnostics"] = diagnostics
             except RBackendError:
@@ -468,7 +602,76 @@ def run_r_function(
     return frame, provenance
 
 
+_RF_CODE = (
+    r"""
+function(mat, params) {
+    # Keep the upstream algorithm intact. Capture its documented verbose
+    # iteration messages only to expose work/rollback diagnostics.
+    frames <- as.data.frame(t(mat))
+    log <- utils::capture.output(
+        fit <- missForest::missForest(
+            frames, ntree=as.integer(params$n_estimators),
+            maxiter=as.integer(params$max_iter),
+            mtry=as.integer(floor(sqrt(ncol(frames)))),
+            nodesize=c(5L, 1L), replace=TRUE,
+            parallelize="no", num.threads=as.integer(params$n_jobs),
+            backend="ranger", verbose=TRUE)
+    )
+    result <- t(as.matrix(fit$ximp))
+    iterations <- grep("missForest iteration [0-9]+", log, value=TRUE)
+    count <- if (length(iterations)) {
+        max(as.integer(sub(
+            ".*missForest iteration ([0-9]+).*", "\\1", iterations)))
+    } else NULL
+    capped <- !is.null(count) && count == params$max_iter
+    returned <- if (is.null(count)) NULL else if (capped) count else count - 1L
+    oob <- as.numeric(fit$OOBerror)
+    attr(result, "pimqc_diagnostics") <- list(
+        backend="ranger",
+            implementation_identity="original_R_missForest_ranger",
+        forest_package="ranger",
+        forest_package_version=as.character(utils::packageVersion("ranger")),
+        forest_package_path=getNamespaceInfo(asNamespace("ranger"), "path"),
+        forest_function="ranger::ranger",
+        n_estimators=as.integer(params$n_estimators),
+        max_iter=as.integer(params$max_iter),
+        mtry=as.integer(floor(sqrt(ncol(frames)))),
+        ranger_min_bucket=5L, num_threads=as.integer(params$n_jobs),
+        iterations=count, returned_iteration=returned,
+        iteration_source="upstream verbose log",
+        forest_fits=if (is.null(count)) NULL else
+            count * sum(colSums(is.na(frames)) > 0),
+        stopping_reason=if (is.null(count)) "not_reported" else
+            if (capped) "max_iter" else
+            "non_decreasing_change",
+        oob_error=if (length(oob) && all(is.finite(oob))) oob else NULL,
+        oob_error_definition=
+            "upstream missForest OOBerror; not held-out masking error",
+        oob_error_finite=length(oob) > 0 && all(is.finite(oob)),
+        node_semantics="missForest nodesize=c(5,1) maps numeric nodesize """
+    r"""to ranger min.bucket=5; sklearn uses min_samples_leaf=5",
+        kernel_equivalence=FALSE)
+    result
+}
+"""
+)
+
+
 _METHODS: dict[str, dict[str, Any]] = {
+    "RF": {
+        "package": "missForest",
+        "function": "missForest::missForest(backend='ranger')",
+        "parameters": {"n_estimators": 100, "max_iter": 10, "n_jobs": 1},
+        "code": _RF_CODE,
+        "transforms": (
+            "transpose to samples by features for missForest",
+            "transpose ximp back to features by samples",
+            "mean initialization; original observed response rows; "
+            "sequential updates",
+            "input scale preserved; no clipping",
+        ),
+        "preserve_observed": True,
+    },
     "BPCA": {
         "package": "pcaMethods",
         "function": "pcaMethods::pca / pcaMethods::completeObs",
@@ -506,6 +709,9 @@ _METHODS: dict[str, dict[str, Any]] = {
         """,
         "transforms": ("input scale preserved; no clipping",),
         "preserve_observed": True,
+        # QRILC fits each sample independently. A feature missing across
+        # the supported sample columns still contributes to missing fraction.
+        "allow_all_missing_input": True,
     },
     "VSN": {
         "package": "vsn",
@@ -523,14 +729,141 @@ _METHODS: dict[str, dict[str, Any]] = {
 }
 
 
+def _run_r_rf(
+    data: pd.DataFrame,
+    specification: dict[str, Any],
+    effective: dict[str, Any],
+    *,
+    seed: int | None,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Use the sole supported R forest backend on observable axes only."""
+    from .imputation.rf import prepare_rf_frame
+
+    original = _validate_input(data, allow_all_missing_input=True)
+    if seed is not None and (
+        isinstance(seed, bool)
+        or not isinstance(seed, (int, np.integer))
+        or not 0 <= seed <= 2**31 - 1
+    ):
+        raise ValueError("R seed must be an integer from 0 to 2**31 - 1.")
+    seed = None if seed is None else int(seed)
+    supported, support = prepare_rf_frame(data)
+    environment = require_r_functions(
+        {
+            "missForest": ("missForest",),
+            "ranger": ("ranger",),
+        }
+    )
+    with _R_LOCK:
+        ro = _load_r()
+        compatible = ro.r(
+            "function() 'backend' %in% names(formals(missForest::missForest))"
+        )()
+        if not bool(compatible[0]):
+            raise RBackendUnavailable(
+                "The installed missForest does not expose backend='ranger'; "
+                "install a ranger-capable version. randomForest is not "
+                "substituted."
+            )
+    fitted = not supported.empty and bool(supported.isna().any().any())
+    result = data.copy(deep=True)
+    if fitted:
+        subset, provenance = run_r_function(
+            supported,
+            method="RF",
+            seed=seed,
+            parameters=effective,
+            **specification,
+        )
+        result.loc[supported.index, supported.columns] = subset
+        diagnostics = dict(provenance.get("diagnostics", {}))
+    else:
+        package = environment["packages"]["missForest"]
+        provenance = {
+            "implementation": "r",
+            "method": "RF",
+            "package": "missForest",
+            "package_version": package["version"],
+            "package_path": package["path"],
+            "function": specification["function"],
+            "parameters": effective,
+            "seed": seed,
+            "warnings": [],
+            "transforms": list(specification["transforms"]),
+            "r_version": environment.get("r_version"),
+            "rpy2_version": environment.get("rpy2_version"),
+        }
+        diagnostics = {
+            "iterations": 0,
+            "returned_iteration": 0,
+            "forest_fits": 0,
+            "stopping_reason": "insufficient_observable_axes"
+            if supported.empty
+            else "no_missing_values",
+            "oob_error": None,
+            "oob_error_finite": False,
+        }
+    ranger = environment["packages"]["ranger"]
+    diagnostics.update(
+        {
+            **support,
+            "method": "RF",
+            "implementation": "r",
+            "engine": "missForest::missForest(backend='ranger')",
+            "backend": "ranger",
+            "forest_package": "ranger",
+            "forest_package_version": ranger["version"],
+            "forest_package_path": ranger["path"],
+            "forest_function": "ranger::ranger",
+            "seed": seed,
+            "n_estimators": effective["n_estimators"],
+            "n_jobs": effective["n_jobs"],
+            "max_iter": effective["max_iter"],
+            "fit_executed": fitted,
+            "eligible_for_auto": False,
+            "oob_error_computed": fitted,
+            "predicted_cells": int(
+                (data.isna() & result.notna()).to_numpy().sum()
+            ),
+            "unresolved_cells": int(result.isna().to_numpy().sum()),
+        }
+    )
+    provenance["diagnostics"] = diagnostics
+    provenance["fit_executed"] = fitted
+    provenance["r_arguments"] = {
+        "backend": "ranger",
+        "ntree": effective["n_estimators"],
+        "maxiter": effective["max_iter"],
+        "mtry": int(np.sqrt(len(supported))) if not supported.empty else None,
+        "nodesize": [5, 1],
+        "replace": True,
+        "parallelize": "no",
+        "num.threads": effective["n_jobs"],
+        "verbose": True,
+    }
+    provenance["additional_packages"] = {"ranger": dict(ranger)}
+    _validate_output(
+        original,
+        result.to_numpy(),
+        preserve_observed=True,
+        allow_missing=True,
+        defer_output_domain=bool(
+            specification.get("defer_output_domain", False)
+        ),
+    )
+    result.attrs["rf"] = diagnostics
+    return result, provenance
+
+
 def run_r_method(
     method: str,
     data: pd.DataFrame,
     *,
     seed: int | None = None,
+    allow_partial_predictions: bool = False,
     **parameters: Any,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
-    """Call original BPCA, QRILC, or VSN, with explicit supported options.
+    """Call original RF, BPCA, QRILC, or VSN with explicit supported options.
 
     BPCA and QRILC use the scale supplied by their caller. VSN takes unlogged
     intensities and returns the original package's generalized-log2 scale.
@@ -540,6 +873,12 @@ def run_r_method(
     if canonical not in _METHODS:
         raise ValueError(f"No original R implementation for {method!r}.")
     specification = dict(_METHODS[canonical])
+    if allow_partial_predictions:
+        if canonical not in {"BPCA", "QRILC", "RF"}:
+            raise ValueError("Partial predictions apply only to R imputation.")
+        # In complete delivery the stage consumes valid predictions and
+        # handles undefined ones cell by cell, preserving observed values.
+        specification["defer_output_domain"] = True
     effective = dict(specification.pop("parameters"))
     unknown = parameters.keys() - effective.keys()
     if unknown:
@@ -548,7 +887,7 @@ def run_r_method(
         )
     effective.update(parameters)
     for name, value in effective.items():
-        integer = name in {"n_components", "max_iter"}
+        integer = name in {"n_components", "max_iter", "n_estimators", "n_jobs"}
         valid_type = (
             isinstance(value, (int, np.integer))
             if integer
@@ -562,6 +901,8 @@ def run_r_method(
         ):
             raise ValueError(f"R option {name!r} must be a positive number.")
         effective[name] = int(value) if integer else float(value)
+    if canonical == "RF":
+        return _run_r_rf(data, specification, effective, seed=seed)
     result, provenance = run_r_function(
         data,
         method=canonical,

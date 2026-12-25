@@ -56,6 +56,7 @@ class MetaboDatasetBuilder:
         self.sample_name = dataset_params.get("sample_name", "Sample Name")
         self.inject_order = dataset_params.get("inject_order", "Inject Order")
         self.resort_strategy = dataset_params.get("resort_inject_order", "Auto")
+        self.injection_order_offsets = {}
 
         self.unique_batches = []
         self.is_multi_batch = False
@@ -257,6 +258,10 @@ class MetaboDatasetBuilder:
                     self.metadata_dataframe.loc[
                         batch_mask, self.inject_order
                     ] += offset
+                    if offset:
+                        self.injection_order_offsets[str(batch_id)] = float(
+                            offset
+                        )
                 previous_max = self.metadata_dataframe.loc[
                     batch_mask, self.inject_order
                 ].max()
@@ -450,7 +455,16 @@ class MetaboDatasetBuilder:
             roles=roles,
             sample_metadata_order=tuple(column_order),
         )
-        context = ProcessingContext.from_mapping(self.dataset_params)
+        context_values = dict(self.dataset_params)
+        if self.injection_order_offsets:
+            context_values["injection_order_offsets"] = dict(
+                self.injection_order_offsets
+            )
+        if "WeightSensitivity" in self.params:
+            context_values["weight_sensitivity"] = dict(
+                self.params["WeightSensitivity"]
+            )
+        context = ProcessingContext.from_mapping(context_values)
         dataset = MetaboDataset.from_tables(
             intensity=self.intensity_dataframe,
             sample_metadata=metadata,

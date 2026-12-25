@@ -7,16 +7,16 @@ selection, filesystem output, and diagnostic rendering are handled elsewhere.
 
 import math
 import warnings
-from typing import Dict, Optional, Tuple
+from typing import Optional
 
 import numpy as np
 import pandas as pd
-from loguru import logger
 from sklearn.linear_model import LinearRegression
 from sklearn.preprocessing import SplineTransformer
 
 from ...constants import DEFAULT_RANDOM_SEED
 from .missing_input import prepare_median_input
+from .waveica_gam import OrderGCV
 
 
 class WaveICA2Corrector:
@@ -48,7 +48,8 @@ class WaveICA2Corrector:
             n_components: Maximum independent components per wavelet scale.
             cutoff: Minimum order-association threshold for component removal.
             n_levels: Optional explicit number of wavelet levels.
-            spline_knots: Knots used to model injection-order trends.
+            spline_knots: The historical default (5) uses the reference-style
+                rank-10 GAM. Other values retain the custom fixed-knot fit.
             max_iter: Maximum iterations for component estimation.
             random_state: Seed for deterministic factor initialization.
         """
@@ -270,7 +271,17 @@ class WaveICA2Corrector:
     def _order_r2(
         self, component: np.ndarray, order_array: np.ndarray
     ) -> float:
-        """Approximate mgcv GAM R2 for a component against injection order."""
+        """Score a single component using the same rule as the joint fit."""
+        if self.spline_knots == 5:
+            return float(
+                OrderGCV(order_array).adjusted_r2(component[:, None])[0]
+            )
+        return self._fixed_spline_r2(component, order_array)
+
+    def _fixed_spline_r2(
+        self, component: np.ndarray, order_array: np.ndarray
+    ) -> float:
+        """Retain the legacy fit for explicitly customized knot counts."""
         valid = np.isfinite(component) & np.isfinite(order_array)
         if valid.sum() < 4:
             return 0.0
@@ -293,16 +304,22 @@ class WaveICA2Corrector:
                 include_bias=False,
             ).fit_transform(x)
             y_hat = LinearRegression().fit(basis, y).predict(basis)
+            model_rank = int(
+                np.linalg.matrix_rank(np.column_stack([np.ones(len(y)), basis]))
+            )
         except Exception:
             x_vec = x[:, 0]
             coefs = np.polyfit(x_vec, y, deg=1)
             y_hat = np.polyval(coefs, x_vec)
+            model_rank = 2
 
         sst = float(np.sum((y - np.mean(y)) ** 2))
         if sst <= 1e-12:
             return 0.0
         sse = float(np.sum((y - y_hat) ** 2))
-        return float(np.clip(1.0 - sse / sst, 0.0, 1.0))
+        if len(y) <= model_rank:
+            return 0.0
+        return float(1.0 - (sse / sst) * (len(y) - 1) / (len(y) - model_rank))
 
     @staticmethod
     def _interpolate_nonblank_proxy(
@@ -420,6 +437,8 @@ class WaveICA2Corrector:
         coeff: np.ndarray,
         order_array: np.ndarray,
         fit_mask: Optional[np.ndarray] = None,
+        *,
+        smoother: Optional[OrderGCV] = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """
         Remove stICA components whose scores are explained by injection order.
@@ -444,12 +463,17 @@ class WaveICA2Corrector:
                 n_components=safe_k,
                 alpha=0.0,
             )
-            r2_vals = np.array(
-                [
-                    self._order_r2(sources[:, i], order_array[fit_mask])
-                    for i in range(safe_k)
-                ]
-            )
+            if self.spline_knots == 5:
+                if smoother is None:
+                    smoother = OrderGCV(order_array[fit_mask])
+                r2_vals = smoother.adjusted_r2(sources)
+            else:
+                r2_vals = np.array(
+                    [
+                        self._fixed_spline_r2(source, order_array[fit_mask])
+                        for source in sources.T
+                    ]
+                )
             selected = np.where(r2_vals >= self.cutoff)[0]
             self.selected_component_counts.append(int(len(selected)))
             self.selected_component_r2.append(r2_vals)
@@ -468,103 +492,146 @@ class WaveICA2Corrector:
             artifact = (mixing[:, selected] @ source_values[:, selected].T).T
             return coeff - artifact, artifact
         except Exception as e:
-            logger.debug(f"WaveICA 2.0 coefficient correction failed: {e}")
-            self.selected_component_counts.append(0)
-            self.selected_component_r2.append(np.array([], dtype=float))
-            return coeff, np.zeros_like(coeff)
+            raise ValueError(
+                f"WaveICA 2.0 coefficient correction failed: {e}"
+            ) from e
+
+    def _fit_full(
+        self, intensity_df, order_array, batch_array=None, blank_mask=None
+    ):
+        """Joint fit on retained non-Blank sequence; restore Blanks
+        unchanged.
+        """
+        order = np.asarray(order_array, dtype=float)
+        n = intensity_df.shape[1]
+        blank = (
+            np.zeros(n, dtype=bool)
+            if blank_mask is None
+            else np.asarray(blank_mask)
+        )
+        if (
+            order.shape != (n,)
+            or blank.shape != (n,)
+            or blank.dtype.kind != "b"
+        ):
+            raise ValueError(
+                "WaveICA needs aligned injection orders and Blank mask."
+            )
+        retained = np.flatnonzero(~blank)
+        if retained.size < 10 or intensity_df.shape[0] < 2:
+            raise ValueError(
+                "WaveICA requires at least ten non-Blank samples and two "
+                "features, matching the original GAM input domain."
+            )
+        if (
+            not np.isfinite(order[retained]).all()
+            or np.unique(order[retained]).size != retained.size
+        ):
+            raise ValueError(
+                "WaveICA requires finite, globally unique non-Blank "
+                "injection orders."
+            )
+        positions = retained[np.argsort(order[retained], kind="stable")]
+        fitting = intensity_df.iloc[:, positions]
+        filled, missing, adapter = prepare_median_input(
+            fitting, np.ones(len(positions), dtype=bool), scale="raw"
+        )
+        data = filled.T.to_numpy(dtype=float)
+        self.selected_component_counts = []
+        self.selected_component_r2 = []
+        coeffs = self._decompose(data)
+        # Each OOF refit builds its own design from training orders only.
+        fit_order = order[positions]
+        smoother = OrderGCV(fit_order) if self.spline_knots == 5 else None
+        cleaned = [
+            self._remove_order_components(c, fit_order, smoother=smoother)[0]
+            for c in coeffs
+        ]
+        corrected = self._reconstruct(cleaned) + data.mean(axis=0)[None, :]
+        corrected[missing.T.to_numpy()] = np.nan
+        result = intensity_df.astype(float).copy()
+        result.iloc[:, positions] = corrected.T
+        self.diagnostics = {
+            "missing_input_adapter": adapter,
+            "fit_sample_ids": [str(x) for x in fitting.columns],
+            "blank_policy": "excluded_from_fit_and_retained_unchanged",
+            "wavelet_levels": len(coeffs) - 1,
+            "selected_component_counts": self.selected_component_counts.copy(),
+            "selected_component_r2": [
+                v.tolist() for v in self.selected_component_r2
+            ],
+            "order_smoother": "thin_plate_gcv" if smoother else "fixed_spline",
+            "order_basis_dimension": 10 if smoother else None,
+            "implementation_note": (
+                "Python stICA with Gaussian thin-plate GAM and "
+                "component-wise GCV"
+                if smoother
+                else "Python stICA with custom fixed-knot regression splines"
+            ),
+            "r2_definition": (
+                "adjusted R2 using GAM effective degrees of freedom"
+                if smoother
+                else "adjusted R2 using fixed spline design rank"
+            ),
+        }
+        return result
 
     def fit_transform(
         self,
-        intensity_df: pd.DataFrame,
-        order_array: np.ndarray,
-        batch_array: Optional[np.ndarray] = None,
-        blank_mask: Optional[np.ndarray] = None,
-    ) -> Dict[str, Tuple[pd.DataFrame, Optional[pd.DataFrame]]]:
-        """Execute WaveICA 2.0 correction."""
-        logger.info("Executing WaveICA 2.0 correction...")
+        intensity_df,
+        order_array,
+        batch_array=None,
+        blank_mask=None,
+        fold_ids=None,
+        qc_mask=None,
+        plan=None,
+    ):
+        """Run the joint Full fit and optional experimental held-out adapter."""
+        if plan is not None:
+            fold_ids = np.asarray(plan.fold_ids)
+        from copy import deepcopy
+        from .waveica_validation import waveica_oof
+        from .execution import run_full_fit, run_oof_validation
 
-        order_array = np.asarray(order_array, dtype=float)
-        if order_array.shape[0] != intensity_df.shape[1]:
-            raise ValueError(
-                "WaveICA 2.0 requires one injection order value per sample."
-            )
-        if batch_array is None:
-            batch_array = np.zeros(intensity_df.shape[1], dtype=int)
-        batch_array = np.asarray(batch_array)
-        if batch_array.shape[0] != intensity_df.shape[1]:
-            raise ValueError("WaveICA 2.0 requires one batch value per sample.")
-        if blank_mask is None:
-            blank_mask = np.zeros(intensity_df.shape[1], dtype=bool)
-        blank_mask = np.asarray(blank_mask, dtype=bool)
-        if blank_mask.shape[0] != intensity_df.shape[1]:
-            raise ValueError("blank_mask must match the sample dimension.")
-
-        sort_idx = np.argsort(order_array, kind="mergesort")
-        inverse_idx = np.argsort(sort_idx)
-        sorted_order = order_array[sort_idx]
-        sorted_batch = batch_array[sort_idx]
-        sorted_blank_mask = blank_mask[sort_idx]
-        fit_mask = ~sorted_blank_mask
-        sorted_df = intensity_df.iloc[:, sort_idx]
-
-        raw = sorted_df.T.values.astype(float)
-        nan_mask = np.isnan(raw)
-        median_frame, _, missing_diagnostics = prepare_median_input(
-            sorted_df, fit_mask, scale="raw"
+        execution = {}
+        full = run_full_fit(
+            lambda: self._fit_full(
+                intensity_df, order_array, batch_array, blank_mask
+            ),
+            execution,
         )
-        self.diagnostics["missing_input_adapter"] = missing_diagnostics
-        proxy, self.blank_proxy_extrapolation_cells = (
-            self._interpolate_nonblank_proxy(
-                raw=raw,
-                batch_array=sorted_batch,
-                order_array=sorted_order,
-                fit_mask=fit_mask,
-            )
+        self.diagnostics = {
+            **getattr(self, "diagnostics", {}),
+            "execution": execution,
+        }
+        if fold_ids is None or not np.any(np.asarray(fold_ids) >= 0):
+            return {"WaveICA 2.0": (full, None)}
+        diagnostics = deepcopy(self.diagnostics)
+        counts, scores = (
+            self.selected_component_counts,
+            self.selected_component_r2,
         )
-        filled = proxy.copy()
-        proxy_missing = np.isnan(filled)
-        filled[proxy_missing] = median_frame.T.to_numpy()[proxy_missing]
-        fit_missing_count = int(nan_mask[fit_mask].sum())
-        if fit_missing_count:
-            logger.warning(
-                "WaveICA temporarily median-filled {} missing cells; "
-                "original missing positions will be restored.",
-                fit_missing_count,
-            )
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", category=RuntimeWarning)
-            fit_means = np.nanmean(raw[fit_mask, :], axis=0)
-        fit_means = np.where(np.isfinite(fit_means), fit_means, 0.0)
-
-        coeffs = self._decompose(filled)
-        self.blank_source_extrapolation_count = 0
-        corrected_pairs = [
-            self._remove_order_components(coeff, sorted_order, fit_mask)
-            for coeff in coeffs
-        ]
-        cleaned_coeffs = [pair[0] for pair in corrected_pairs]
-        artifact_coeffs = [pair[1] for pair in corrected_pairs]
-        corrected = self._reconstruct(cleaned_coeffs) + fit_means[None, :]
-        if sorted_blank_mask.any():
-            artifact = self._reconstruct(artifact_coeffs)
-            corrected[sorted_blank_mask, :] = (
-                raw[sorted_blank_mask, :]
-                - artifact[sorted_blank_mask, :]
-                + fit_means[None, :]
-            )
-            logger.info(
-                "WaveICA 2.0 Blank policy: {} Blank samples received frozen "
-                "artifact predictions ({} proxy fallback cells; {} source "
-                "boundary fallbacks).",
-                int(sorted_blank_mask.sum()),
-                self.blank_proxy_extrapolation_cells,
-                self.blank_source_extrapolation_count,
-            )
-
-        corrected[nan_mask] = np.nan
-        corrected = corrected[inverse_idx, :]
-
-        res_df_full = pd.DataFrame(
-            corrected.T, index=intensity_df.index, columns=intensity_df.columns
+        oof, validation = run_oof_validation(
+            lambda: waveica_oof(
+                intensity_df,
+                full,
+                order_array,
+                batch_array,
+                blank_mask,
+                fold_ids,
+                self._fit_full,
+                qc_mask,
+            ),
+            execution,
+            fallback=(None, {"status": "failed"}),
         )
-        return {"WaveICA 2.0": (res_df_full, None)}
+        self.diagnostics = {
+            **diagnostics,
+            "validation": validation,
+            "execution": execution,
+        }
+        self.selected_component_counts, self.selected_component_r2 = (
+            counts,
+            scores,
+        )
+        return {"WaveICA 2.0": (full, oof)}

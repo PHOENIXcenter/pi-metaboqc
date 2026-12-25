@@ -9,11 +9,138 @@ from __future__ import annotations
 import pandas as pd
 from loguru import logger
 
+from ...core.routes import normalize_route_labels
 from .. import plot_utils as pu
 
 
 class FilteringDashboardMixin:
     """Assemble standard and experimental filtering dashboards."""
+
+    @staticmethod
+    def _has_joint_subject_groups(tracking):
+        return "subject_test_group" in tracking and (
+            "Subject_Missingness_Evidence" in tracking
+            or (
+                "joint_test_routing" in tracking
+                and tracking["joint_test_routing"].eq(True).any()
+            )
+        )
+
+    def _plot_subject_route_evidence(self, tracking, ax):
+        """Cross-tabulate quality routes with paired Subject evidence for all
+        features.
+        """
+        source = (
+            tracking["quality_route"]
+            if "quality_route" in tracking
+            else tracking["Stage1_Status"]
+        )
+        route = normalize_route_labels(source, strict=False)
+        route = route.where(
+            route.isin(["R-route", "S-route", "INVALID"]), "Unknown"
+        )
+        if self._has_joint_subject_groups(tracking):
+            labels = {
+                "subject_complete": "Complete",
+                "dual_rejection": "KS + Cucconi\nreject",
+                "ks_only": "KS\nonly",
+                "cucconi_only": "Cucconi\nonly",
+                "dual_nonrejection": "Neither\nrejects",
+                "undetermined": "Undetermined",
+            }
+            groups = (
+                tracking["subject_test_group"]
+                .astype(object)
+                .fillna("undetermined")
+            )
+            group_labels = groups.map(labels).fillna("Undetermined")
+            rows = ["R-route", "S-route", "Excluded"]
+            if route.eq("Unknown").any():
+                rows.append("Unknown")
+            counts = pd.crosstab(
+                route.replace("INVALID", "Excluded"), group_labels
+            )
+            counts = counts.reindex(
+                index=rows, columns=list(labels.values()), fill_value=0
+            )
+            counts.loc["Total"] = counts.sum()
+            counts["Total"] = counts.sum(axis=1)
+            valid = groups.isin(
+                [
+                    "dual_rejection",
+                    "ks_only",
+                    "cucconi_only",
+                    "dual_nonrejection",
+                ]
+            )
+            pu.plot_audit_counts(
+                ax,
+                counts,
+                "Quality route",
+                "Feature counts by quality route and actual-sample test "
+                "outcome",
+                f"{len(tracking):,} features  ·  {valid.sum():,} valid KS / "
+                "Cucconi pairs"
+                "  ·  BH q ≤ 0.05 per test",
+            )
+            widths = (0.15, 0.11, 0.135, 0.09, 0.11, 0.115, 0.185, 0.105)
+            for (_, column), cell in ax.tables[0].get_celld().items():
+                cell.set_width(widths[column])
+            return ax
+        labels = {
+            "no_missing_subject": "Complete",
+            "dual_reference_rejection": "Both reject",
+            "dual_reference_not_rejected": "Neither\nrejects",
+            "discordant": "Discordant",
+            "insufficient_evidence": "Insufficient",
+            "no_detected_missingness_dependence": "Not\nselected",
+            "no_subject_samples": "No Subject",
+        }
+        evidence = (
+            tracking["Subject_Missingness_Evidence"]
+            .map(labels)
+            .fillna("Unknown")
+        )
+        table = pd.crosstab(route.replace("INVALID", "Excluded"), evidence)
+        rows = ["R-route", "S-route", "Excluded"]
+        if "Unknown" in table.index:
+            rows.append("Unknown")
+        columns = list(labels.values())[:5]
+        columns.extend(
+            label
+            for label in ["Not\nselected", "No Subject", "Unknown"]
+            if label in table.columns
+        )
+        table = table.reindex(index=rows, columns=columns, fill_value=0)
+        table["Total"] = table.sum(axis=1)
+        paired = evidence.isin(
+            ["Both reject", "Neither\nrejects", "Discordant"]
+        ).sum()
+        known_missing = evidence.isin(
+            [
+                "Both reject",
+                "Neither\nrejects",
+                "Discordant",
+                "Insufficient",
+                "Not\nselected",
+            ]
+        )
+        if evidence.eq("No Subject").all():
+            missing_text = "no Subject samples"
+        elif "Unknown" in columns:
+            missing_text = "Subject missingness count unavailable"
+        else:
+            missing_text = (
+                f"{int(known_missing.sum()):,} with actual-sample gaps"
+            )
+        return pu.plot_audit_counts(
+            ax,
+            table,
+            "Quality route",
+            "Quality route and actual-sample KS / Cucconi evidence",
+            f"{len(tracking):,} features  ·  {missing_text}  ·  "
+            f"{int(paired):,} valid pairs  ·  BH q ≤ 0.05 per test",
+        )
 
     def plot_mv_filtering_dashboard(
         self,
@@ -23,6 +150,7 @@ class FilteringDashboardMixin:
         mnar_qc_mv_tol: float = 0.2,
         mnar_int_threshold: float | None = None,
         mnar_intensity_pct: float = 0.1,
+        threshold_details: bool = True,
     ) -> object | None:
         """Assemble the high-missing-value filtering dashboard.
 
@@ -38,7 +166,8 @@ class FilteringDashboardMixin:
         pw.clear()
 
         # Initialize data copy and evaluate the three orthogonal layout states.
-        df_curr = self._route_tracking(tracking_df)
+        tracking = self._route_tracking(tracking_df)
+        df_curr = tracking
         has_group_info = self.payload.biological_groups_available and (
             "Max_Group_MV_Pct" in df_curr.columns
         )
@@ -51,15 +180,62 @@ class FilteringDashboardMixin:
         )
 
         if feature_mv_skipped:
+            if not threshold_details and self._has_joint_subject_groups(
+                tracking
+            ):
+                ax = pw.Brick(
+                    figsize=(pu.DASHBOARD_TARGET_WIDTH_IN, 1.70),
+                    label="subject_route_evidence",
+                )
+                return self._plot_subject_route_evidence(tracking, ax)
             logger.info(
                 "Feature MV filtering was skipped; no dashboard is produced."
             )
             return None
 
+        has_evidence = (
+            "Subject_Missingness_Evidence" in tracking
+            or self._has_joint_subject_groups(tracking)
+        )
+        if has_evidence and not threshold_details:
+            # Explicit compact view for callers requesting the evidence plot.
+            ax_flow = pw.Brick(
+                figsize=(pu.DASHBOARD_TARGET_WIDTH_IN, 2.65), label="flowchart"
+            )
+            self._plot_mv_filtering_flowchart(
+                df_curr,
+                ax_flow,
+                mnar_group_mv_tol,
+                mnar_qc_mv_tol,
+                active_base_tol,
+                has_group_info,
+                mnar_intensity_pct,
+                compact=True,
+                global_mv_tol=self.payload.global_mv_tolerance,
+            )
+            ax_evidence = pw.Brick(
+                figsize=(pu.DASHBOARD_TARGET_WIDTH_IN, 1.42),
+                label="subject_route_evidence",
+            )
+            self._plot_subject_route_evidence(tracking, ax_evidence)
+            composed = pw.vstack(
+                ax_flow,
+                ax_evidence,
+                direction="b",
+                margin=0.12,
+                adjust_width=False,
+                adjust_height=False,
+            )
+            return self._finalize_article_dashboard(composed)
+
         has_sample_diagnostic = (
             sample_filter_status == "completed" and not sample_track.empty
         )
-        layout_width = 12.0 if has_group_info or has_sample_diagnostic else 8.0
+        layout_width = (
+            16.0
+            if has_group_info and has_sample_diagnostic
+            else (12.0 if has_group_info or has_sample_diagnostic else 8.0)
+        )
         ax_sample = None
         if has_sample_diagnostic:
             ax_sample = pw.Brick(
@@ -75,16 +251,8 @@ class FilteringDashboardMixin:
 
         # Dynamic layout assembly based on biological grouping
         if has_group_info:
-            # Layout A: With Groups (1+2 Top, 1+1+1 Bottom)
-
-            # Flowchart ratio is 2 units wide to match the bottom 2 plots
-            flow_width = 8.0 if ax_sample is not None else 12.0
             ax_flow = pw.Brick(
-                figsize=pu.dashboard_brick_size(
-                    flow_width,
-                    4.0 if ax_sample is not None else 2.65,
-                    layout_width,
-                ),
+                figsize=(pu.DASHBOARD_TARGET_WIDTH_IN, 2.35),
                 label="flowchart",
             )
             self._plot_mv_filtering_flowchart(
@@ -93,6 +261,7 @@ class FilteringDashboardMixin:
                 mnar_group_mv_tol=mnar_group_mv_tol,
                 mnar_qc_mv_tol=mnar_qc_mv_tol,
                 active_base_tol=active_base_tol,
+                global_mv_tol=self.payload.global_mv_tolerance,
                 has_group_info=True,
                 mnar_intensity_pct=mnar_intensity_pct,
                 compact=True,
@@ -157,27 +326,19 @@ class FilteringDashboardMixin:
                 article_compact=True,
             )
 
-            # Column-first topology binding to enforce strict vertical alignment
-            # Prevents width stretching caused by the axis-off flowchart
             if ax_sample is not None:
-                col_left = ax_sample / ax_group_rescue
-                col_right = ax_flow / (ax_qc_rescue | ax_base_check)
-                return col_left | col_right
-            return ax_flow / (ax_group_rescue | ax_qc_rescue | ax_base_check)
+                diagnostics = (
+                    ax_sample | ax_group_rescue | ax_qc_rescue | ax_base_check
+                )
+            else:
+                diagnostics = ax_group_rescue | ax_qc_rescue | ax_base_check
 
         else:
-            # Layout B: No Groups. Keep the QC-only flowchart at its canonical
-            # two-column width; do not stretch it when a Sample MV panel is
-            # available.
-            diagnostic_width = 6.0 if ax_sample is not None else 4.0
+            diagnostic_width = 4.0
 
             # The flowchart spans the available feature-only or combined row.
             ax_flow = pw.Brick(
-                figsize=pu.dashboard_brick_size(
-                    8.0,
-                    4.0 if ax_sample is not None else 2.65,
-                    layout_width,
-                ),
+                figsize=(pu.DASHBOARD_TARGET_WIDTH_IN, 2.35),
                 label="flowchart",
             )
             self._plot_mv_filtering_flowchart(
@@ -186,6 +347,7 @@ class FilteringDashboardMixin:
                 mnar_group_mv_tol=None,
                 mnar_qc_mv_tol=mnar_qc_mv_tol,
                 active_base_tol=active_base_tol,
+                global_mv_tol=self.payload.global_mv_tolerance,
                 has_group_info=False,
                 mnar_intensity_pct=mnar_intensity_pct,
                 compact=True,
@@ -238,10 +400,17 @@ class FilteringDashboardMixin:
                 threshold_label="QC MV",
             )
 
+            diagnostics = ax_qc_rescue | ax_base_check
             if ax_sample is not None:
-                row_top = ax_sample | ax_flow
-                return row_top / (ax_qc_rescue | ax_base_check)
-            return ax_flow / (ax_qc_rescue | ax_base_check)
+                diagnostics = ax_sample | diagnostics
+
+        return pw.vstack(
+            diagnostics,
+            ax_flow,
+            direction="t",
+            margin=0.16,
+            adjust_height=False,
+        )
 
     # Manuscript-Only Filtering Dashboards
     def plot_high_mv_filter_article_dashboard(self) -> object | None:
@@ -323,9 +492,7 @@ class FilteringDashboardMixin:
             "Group-Pattern\nS-route",
             article_compact=True,
         )
-        self._apply_article_panel_format(
-            ax_group, "Group-Pattern\nS-route"
-        )
+        self._apply_article_panel_format(ax_group, "Group-Pattern\nS-route")
         # The general annotation solver can place this label below the axes.
         # Keep the article label beside its guide and inside the top edge so
         # the narrow manuscript panel never crosses its x-axis label.
@@ -378,9 +545,7 @@ class FilteringDashboardMixin:
             "Min group MV (%)",
             article_compact=True,
         )
-        self._apply_article_panel_format(
-            ax_mar, "R-route\nEligibility"
-        )
+        self._apply_article_panel_format(ax_mar, "R-route\nEligibility")
 
         return self._finalize_article_dashboard(ax_group | ax_qc | ax_mar)
 
@@ -402,14 +567,6 @@ class FilteringDashboardMixin:
         blank_mean = self.audit_tables.get("blank_mean")
         has_blanks = blank_mean is not None and not blank_mean.empty
 
-        idx_mar = self.audit_tables.get("idx_mar", pd.Index([]))
-        if self.audit_tables.get("quality_filter_mode") == "quality_only":
-            # Quality-only runs have no R-route labels.  The QC-RSD diagnostic
-            # still covers every feature that reached the quality stage.
-            qc_rsd_all = self.audit_tables.get("qc_rsd_all")
-            if qc_rsd_all is not None:
-                idx_mar = qc_rsd_all.index
-
         # Topology A: 1x3 Grid (Blank samples exist)
         if has_blanks:
             layout_width = 12.0
@@ -427,7 +584,7 @@ class FilteringDashboardMixin:
             )
 
             self._plot_qc_blank_scatter(ax=ax1, article_compact=True)
-            self._plot_rsd_dist(idx_mar=idx_mar, ax=ax2, article_compact=True)
+            self._plot_rsd_dist(ax=ax2, article_compact=True)
             self._plot_retained_count_steps(ax=ax3, article_compact=True)
 
             return ax1 | ax2 | ax3
@@ -444,7 +601,7 @@ class FilteringDashboardMixin:
                 label="retention",
             )
 
-            self._plot_rsd_dist(idx_mar=idx_mar, ax=ax2, article_compact=True)
+            self._plot_rsd_dist(ax=ax2, article_compact=True)
             self._plot_retained_count_steps(ax=ax3, article_compact=True)
 
             return ax2 | ax3
@@ -453,10 +610,7 @@ class FilteringDashboardMixin:
         """
         Create a compact three-panel summary of low-quality feature filtering.
 
-        The QC-RSD panel uses the same eligible feature set as the filtering
-        engine: R-route features in the combined workflow, or all features
-        in a quality-only run. S-route is exempt from this QC-RSD check,
-        without implying a statistical missingness mechanism.
+        The QC-RSD panel uses the screened features recorded by this run.
 
         """
         try:
@@ -468,12 +622,8 @@ class FilteringDashboardMixin:
             return None
 
         blank_mean = self.audit_tables.get("blank_mean")
-        idx_mar = self.audit_tables.get("idx_mar", pd.Index([]))
-        if self.audit_tables.get("quality_filter_mode") == "quality_only":
-            qc_rsd_all = self.audit_tables.get("qc_rsd_all")
-            if qc_rsd_all is not None:
-                idx_mar = qc_rsd_all.index
-        if blank_mean is None or blank_mean.empty or len(idx_mar) == 0:
+        screened, _ = self._screened_qc_rsd()
+        if blank_mean is None or blank_mean.empty or screened.empty:
             logger.warning(
                 "Blank/QC and eligible QC-RSD inputs are required for the "
                 "article dashboard."
@@ -497,7 +647,6 @@ class FilteringDashboardMixin:
         self._apply_article_panel_format(ax_blank, "Blank/QC Check")
 
         self._plot_rsd_dist(
-            idx_mar=idx_mar,
             ax=ax_rsd,
             article_compact=True,
         )

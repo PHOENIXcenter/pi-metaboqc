@@ -25,6 +25,7 @@ def render_assessment(
     *,
     legend_mode: str = "external",
     stage_label: str | None = None,
+    include_individual_panels: bool = True,
     include_dashboard: bool = True,
     include_reference_charts: bool = True,
     show_plot: bool = False,
@@ -53,6 +54,88 @@ def render_assessment(
         raise ValueError("Assessment plot payload is unavailable.")
     plotter = AssessmentPlotter(audit.plot_payload)
     legend_mode = plotter._validate_legend_mode(legend_mode)
+    if include_individual_panels:
+        _render_individual_panels(plotter, audit, output_dir, legend_mode)
+    else:
+        # A repeated stage export can switch from standalone panels to the
+        # dashboard.
+        # Only remove the SVGs owned by this renderer.
+        for prefix in (
+            "QC_Correlation_Heatmap",
+            "Batch_Correlation_Heatmap",
+            "PCA_Scatter_QC_Sample",
+            "Outlier_Scatter",
+            "RSD_Barplot",
+        ):
+            for suffix in (".svg", "_Legend.svg"):
+                (destination / f"{prefix}{suffix}").unlink(missing_ok=True)
+
+    if include_reference_charts and audit.internal_standard_ids:
+        is_grid = plotter.plot_ref_shewhart_chart(
+            ref_data=audit.internal_standard_data,
+            valid_feats=audit.internal_standard_ids,
+            sample_type=audit.sample_type_column,
+            batch=audit.batch_column,
+            inject_order=audit.injection_order_column,
+            qc_label=audit.qc_label,
+            actual_label=audit.actual_label,
+            bound_type=audit.boundary_type,
+            ref_type="IS",
+        )
+        plotter.save_and_show_pw(
+            pw_obj=is_grid,
+            show_plot=False,
+            file_path=os.path.join(output_dir, "IS_Shewhart_Chart"),
+        )
+
+    if include_reference_charts and audit.outlier_reference_ids:
+        orf_grid = plotter.plot_ref_shewhart_chart(
+            ref_data=audit.outlier_reference_data,
+            valid_feats=audit.outlier_reference_ids,
+            sample_type=audit.sample_type_column,
+            batch=audit.batch_column,
+            inject_order=audit.injection_order_column,
+            qc_label=audit.qc_label,
+            actual_label=audit.actual_label,
+            bound_type=audit.boundary_type,
+            ref_type="ORF",
+        )
+        plotter.save_and_show_pw(
+            pw_obj=orf_grid,
+            show_plot=False,
+            file_path=os.path.join(output_dir, "ORF_Shewhart_Chart"),
+        )
+
+    if include_dashboard:
+        dashboard = plotter.plot_assessment_dashboard(
+            pca_res=audit.pca_results,
+            rsd_data=audit.rsd_distribution,
+            batch_corr=audit.batch_qc_correlation,
+            corr_mat=audit.qc_correlation,
+            qc_mask=audit.qc_correlation_mask,
+            batches=audit.qc_batches,
+            method=audit.correlation_method,
+            sample_type=audit.sample_type_column,
+            sample_name=audit.sample_name_column,
+            batch=audit.batch_column,
+            qc_label=audit.qc_label,
+            actual_label=audit.actual_label,
+            is_flags=audit.internal_standard_flags,
+            orf_flags=audit.outlier_reference_flags,
+        )
+        grid_path = os.path.join(output_dir, "QA_Summary_Dashboard.svg")
+        plotter.save_and_show_pw(
+            pw_obj=dashboard, file_path=grid_path, show_plot=show_plot
+        )
+
+        logger.info(f"Assessor summary dashboard saved as: {grid_path}")
+        logger.success("Data quality assessment completed.")
+
+
+def _render_individual_panels(plotter, audit, output_dir, legend_mode):
+    """Export standalone QA panels and any external legends for figure
+    assembly.
+    """
     title_mode = "stage" if legend_mode == "external" else "full"
 
     plotter.save_and_close_fig(
@@ -197,64 +280,3 @@ def render_assessment(
             bbox_inches="tight",
             pad_inches=0.03,
         )
-
-    if include_reference_charts and audit.internal_standard_ids:
-        is_grid = plotter.plot_ref_shewhart_chart(
-            ref_data=audit.internal_standard_data,
-            valid_feats=audit.internal_standard_ids,
-            sample_type=audit.sample_type_column,
-            batch=audit.batch_column,
-            inject_order=audit.injection_order_column,
-            qc_label=audit.qc_label,
-            actual_label=audit.actual_label,
-            bound_type=audit.boundary_type,
-            ref_type="IS",
-        )
-        plotter.save_and_show_pw(
-            pw_obj=is_grid,
-            show_plot=False,
-            file_path=os.path.join(output_dir, "IS_Shewhart_Chart"),
-        )
-
-    if include_reference_charts and audit.outlier_reference_ids:
-        orf_grid = plotter.plot_ref_shewhart_chart(
-            ref_data=audit.outlier_reference_data,
-            valid_feats=audit.outlier_reference_ids,
-            sample_type=audit.sample_type_column,
-            batch=audit.batch_column,
-            inject_order=audit.injection_order_column,
-            qc_label=audit.qc_label,
-            actual_label=audit.actual_label,
-            bound_type=audit.boundary_type,
-            ref_type="ORF",
-        )
-        plotter.save_and_show_pw(
-            pw_obj=orf_grid,
-            show_plot=False,
-            file_path=os.path.join(output_dir, "ORF_Shewhart_Chart"),
-        )
-
-    if include_dashboard:
-        dashboard = plotter.plot_assessment_dashboard(
-            pca_res=audit.pca_results,
-            rsd_data=audit.rsd_distribution,
-            batch_corr=audit.batch_qc_correlation,
-            corr_mat=audit.qc_correlation,
-            qc_mask=audit.qc_correlation_mask,
-            batches=audit.qc_batches,
-            method=audit.correlation_method,
-            sample_type=audit.sample_type_column,
-            sample_name=audit.sample_name_column,
-            batch=audit.batch_column,
-            qc_label=audit.qc_label,
-            actual_label=audit.actual_label,
-            is_flags=audit.internal_standard_flags,
-            orf_flags=audit.outlier_reference_flags,
-        )
-        grid_path = os.path.join(output_dir, "QA_Summary_Dashboard.svg")
-        plotter.save_and_show_pw(
-            pw_obj=dashboard, file_path=grid_path, show_plot=show_plot
-        )
-
-        logger.info(f"Assessor summary dashboard saved as: {grid_path}")
-        logger.success("Data quality assessment completed.")

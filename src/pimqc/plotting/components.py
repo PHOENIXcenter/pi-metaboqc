@@ -17,6 +17,11 @@ from . import plot_utils as pu
 from .heatmap import heatmap_annotation_fontsize, score_heatmap_cmap
 
 
+def score_summary_x_upper(longest_bar: float) -> float:
+    """Leave room for end labels on a zero-based candidate score axis."""
+    return max(longest_bar + 0.08, longest_bar * 1.10, 0.20)
+
+
 @dataclass(frozen=True)
 class ScoreComponentSpec:
     """Describe one weighted component in a candidate score plot."""
@@ -111,16 +116,13 @@ class CandidateScoreRenderer:
                 label=spec.label,
                 zorder=3,
             )
-            for y_index, (_, row) in enumerate(data.iterrows()):
-                score = row.get(spec.column, np.nan)
-                if values[y_index] < spec.annotation_threshold:
-                    continue
-                if not np.isfinite(score):
+            for y_index, contribution in enumerate(values):
+                if contribution < spec.annotation_threshold:
                     continue
                 ax.text(
-                    starts[y_index] + values[y_index] / 2.0,
+                    starts[y_index] + contribution / 2.0,
                     y_index,
-                    f"{float(score):.2f}",
+                    f"{contribution:.2f}",
                     va="center",
                     ha="center",
                     fontsize=pu.DEFAULT_ANNOTATION_FONTSIZE,
@@ -130,17 +132,17 @@ class CandidateScoreRenderer:
                 )
             left += values
 
-        x_upper = float(np.nanmax(left)) if left.size else 1.0
-        x_upper = min(1.08, max(x_upper + 0.08, x_upper * 1.10, 0.20))
+        x_upper = score_summary_x_upper(float(left.max()) if left.size else 0.0)
         for y_index, (_, row) in enumerate(data.iterrows()):
             total = row.get(total_column, np.nan)
             is_valid = (
                 not status_column or row.get(status_column) == valid_status
             )
+            scored = is_valid and np.isfinite(total)
             text = (
                 f"{float(total):.3f}"
-                if is_valid and np.isfinite(total)
-                else "failed"
+                if scored
+                else row.get("score_note", "failed")
             )
             ax.text(
                 min(float(left[y_index]) + 0.015, x_upper * 0.97),
@@ -149,8 +151,8 @@ class CandidateScoreRenderer:
                 va="center",
                 ha="left",
                 fontsize=pu.DEFAULT_ANNOTATION_FONTSIZE,
-                color="0.15" if text != "failed" else "0.45",
-                style="normal" if text != "failed" else "italic",
+                color="0.15" if scored else "0.45",
+                style="normal" if scored else "italic",
             )
 
         labels = []
@@ -187,6 +189,7 @@ class ScorecardMetricSpec:
     column: str
     label: str
     formatter: Callable[[float], str] = lambda value: f"{value:.2f}"
+    color: str | None = None
 
 
 class MetricScorecardRenderer:
@@ -216,7 +219,12 @@ class MetricScorecardRenderer:
         """Render a bounded 0-1 heatmap while retaining missing cells."""
         columns = [metric.column for metric in self.metrics]
         matrix = frame[columns].apply(pd.to_numeric, errors="coerce").to_numpy()
-        cmap = score_heatmap_cmap()
+        cmaps = {
+            metric.column: score_heatmap_cmap(
+                metric.color or pu.PRIMARY_ACCENT_COLOR
+            )
+            for metric in self.metrics
+        }
         annotation_size = heatmap_annotation_fontsize(
             ax,
             n_rows=matrix.shape[0],
@@ -226,13 +234,15 @@ class MetricScorecardRenderer:
             min_size=4.0,
         )
         # Mask invalid cells instead of mapping NA to the lowest score color.
-        ax.imshow(
-            np.ma.masked_invalid(matrix),
-            cmap=cmap,
-            vmin=0.0,
-            vmax=1.0,
-            aspect="auto",
-        )
+        for x_index, metric in enumerate(self.metrics):
+            ax.imshow(
+                np.ma.masked_invalid(matrix[:, x_index : x_index + 1]),
+                cmap=cmaps[metric.column],
+                vmin=0.0,
+                vmax=1.0,
+                aspect="auto",
+                extent=(x_index - 0.5, x_index + 0.5, len(frame) - 0.5, -0.5),
+            )
         ax.set_xticks(np.arange(len(columns)))
         ax.set_xticklabels([metric.label for metric in self.metrics])
         ax.set_yticks(np.arange(len(frame)))
@@ -274,7 +284,7 @@ class MetricScorecardRenderer:
                 color = (
                     "0.35"
                     if not np.isfinite(value)
-                    else pu.get_contrast_color(cmap(value))
+                    else pu.get_contrast_color(cmaps[metric.column](value))
                 )
                 ax.text(
                     x_index,

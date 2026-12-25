@@ -6,6 +6,8 @@ layouts are assembled from the diagnostic and scorecard sibling modules.
 
 from __future__ import annotations
 
+import textwrap
+
 import matplotlib.pyplot as plt
 from loguru import logger
 
@@ -35,28 +37,43 @@ class NormalizationDashboardMixin:
         score_cols, label_map, color_map = (
             self._normalization_score_component_style()
         )
+        component_weights = self._normalization_component_weights()
+        current_qc_reference = (
+            label_map["rle_alignment_change_score"] == "Held-out QC alignment"
+        )
+        baseline_label = (
+            r"Robust $\log_2$" if current_qc_reference else "Before Norm"
+        )
+        candidate_label = (
+            self.payload.selection.get("selected_method") or "After Norm"
+        )
+        stage_names = {
+            "Before Norm": baseline_label,
+            "After Norm": candidate_label,
+        }
         score_handles = [
             mpatches.Patch(
                 facecolor=color_map[col],
                 edgecolor="k",
                 linewidth=legend_linewidth,
-                label=label_map[col],
+                label=f"{label_map[col]} ({component_weights[col]:.0%})",
             )
             for col in score_cols
+            if component_weights.get(col, 0.0) > 0.0
         ]
         rle_handles = [
-            mpatches.Patch(
-                facecolor=self.pal["Before Norm"],
-                edgecolor="k",
-                linewidth=legend_linewidth,
-                label="Before Norm",
-            ),
-            mpatches.Patch(
-                facecolor=self.pal["After Norm"],
-                edgecolor="k",
-                linewidth=legend_linewidth,
-                label="After Norm",
-            ),
+            mlines.Line2D(
+                [],
+                [],
+                color=self.pal[stage],
+                marker="o",
+                linestyle="",
+                markeredgecolor="k",
+                markeredgewidth=legend_linewidth,
+                markersize=marker_size,
+                label=stage_names[stage],
+            )
+            for stage in ("Before Norm", "After Norm")
         ]
         variance_handles = [
             mlines.Line2D(
@@ -67,7 +84,7 @@ class NormalizationDashboardMixin:
                 marker="o",
                 linewidth=line_width,
                 markersize=marker_size,
-                label="Before Norm",
+                label=baseline_label,
             ),
             mlines.Line2D(
                 [],
@@ -77,7 +94,7 @@ class NormalizationDashboardMixin:
                 marker="o",
                 linewidth=line_width,
                 markersize=marker_size,
-                label="After Norm",
+                label=candidate_label,
             ),
         ]
         distance_handles = [
@@ -90,7 +107,7 @@ class NormalizationDashboardMixin:
                 markeredgecolor="k",
                 markeredgewidth=0.5 if article_compact else 0.25,
                 markersize=marker_size,
-                label="Before Norm",
+                label=baseline_label,
             ),
             mlines.Line2D(
                 [0],
@@ -101,7 +118,7 @@ class NormalizationDashboardMixin:
                 markeredgecolor="k",
                 markeredgewidth=0.5 if article_compact else 0.25,
                 markersize=marker_size,
-                label="After Norm",
+                label=candidate_label,
             ),
         ]
 
@@ -111,9 +128,21 @@ class NormalizationDashboardMixin:
                 ("Normalization score components", score_handles)
             )
         for panel, title, handles in (
-            ("QC_Alignment", "QC RLE alignment stage", rle_handles),
-            ("QC_Variance", "QC variance stabilization stage", variance_handles),
-            ("QC_Structure", "QC structure distance stage", distance_handles),
+            (
+                "QC_Alignment",
+                label_map["rle_alignment_change_score"] + " stages",
+                rle_handles,
+            ),
+            (
+                "QC_Variance",
+                label_map["variance_stabilization_score"] + " stages",
+                variance_handles,
+            ),
+            (
+                "QC_Structure",
+                label_map["qc_structure_change_score"] + " stages",
+                distance_handles,
+            ),
         ):
             if diagnostic_panels is None or panel in diagnostic_panels:
                 legend_groups.append((title, handles))
@@ -128,7 +157,7 @@ class NormalizationDashboardMixin:
             start_bbox=(0.0, 1.0),
             row_gap=0.035,
             layout_cols=layout_cols,
-            column_gap=0.12,
+            column_gap=0.035 if layout_cols > 1 else 0.12,
             max_item_rows=6,
             borderaxespad=0.0,
             handlelength=1.0 if article_compact else 1.8,
@@ -206,7 +235,7 @@ class NormalizationDashboardMixin:
         is_auto = bool(auto_summary)
         layout_width = 13.7 if is_auto else 8.0
         panel_size = (
-            pu.dashboard_brick_size(3.0, 4.0, layout_width)
+            pu.dashboard_brick_size(4.0, 4.0, 16.0)
             if is_auto
             else pu.dashboard_brick_size(
                 4.0,
@@ -230,6 +259,14 @@ class NormalizationDashboardMixin:
                     ax=panel, show_legend=not is_auto, article_compact=True
                 )
             if result is not None:
+                if is_auto:
+                    panel.set_title(
+                        textwrap.fill(
+                            panel.get_title(), width=19, break_long_words=False
+                        ),
+                        fontsize=pu.DEFAULT_TITLE_FONTSIZE,
+                        fontweight=pu.DEFAULT_TITLE_WEIGHT,
+                    )
                 diagnostics[label] = panel
 
         if not is_auto:
@@ -240,17 +277,17 @@ class NormalizationDashboardMixin:
         summary_panels = []
         ax_auto = self.plot_normalization_score_summary(
             auto_summary=auto_summary,
-            figsize=pu.dashboard_brick_size(6.2, 4.0, layout_width),
+            figsize=pu.dashboard_brick_size(5.0, 4.0, 12.3),
             show_legend=False,
         )
         if ax_auto is not None:
             summary_panels.append(ax_auto)
 
         ax_scorecard = pw.Brick(
-            figsize=pu.dashboard_brick_size(4.9, 4.0, layout_width),
-            label="Norm_Preservation_Scorecard",
+            figsize=pu.dashboard_brick_size(4.8, 4.0, 12.3),
+            label="Norm_Component_Scorecard",
         )
-        scorecard = self.plot_normalization_preservation_scorecard(
+        scorecard = self.plot_normalization_component_scorecard(
             auto_summary=auto_summary, ax=ax_scorecard
         )
         if scorecard is not None and ax_scorecard.axison:
@@ -259,34 +296,46 @@ class NormalizationDashboardMixin:
             ax_scorecard.set_visible(False)
 
         ax_legend = pw.Brick(
-            figsize=pu.dashboard_brick_size(2.6, 4.0, layout_width),
+            figsize=pu.dashboard_brick_size(2.5, 4.0, 12.3),
             label="normalization_dashboard_legend",
         )
-        if self.plot_normalization_dashboard_legend(
+        legend = self.plot_normalization_dashboard_legend(
             ax=ax_legend,
             diagnostic_panels=set(diagnostics),
             show_score_components=ax_auto is not None,
-        ) is not None:
-            summary_panels.append(ax_legend)
-
-        summary_row = self._compose_normalization_panels(
+            layout_cols=1,
+            article_compact=True,
+        )
+        if legend is not None:
+            summary_panels.append(legend)
+        summary = self._compose_normalization_panels(
             summary_panels, max_columns=3
         )
-        diagnostic_row = self._compose_normalization_panels(
+        diagnostic_grid = self._compose_normalization_panels(
             list(diagnostics.values()), max_columns=4
         )
-        if summary_row is None:
-            return diagnostic_row
-        if diagnostic_row is None:
-            return summary_row
-        return summary_row / diagnostic_row
+        if summary is not None and diagnostic_grid is not None:
+            dashboard = pw.vstack(
+                diagnostic_grid,
+                summary,
+                direction="t",
+                margin=0.20,
+                adjust_height=False,
+            )
+        else:
+            dashboard = summary if summary is not None else diagnostic_grid
+        if dashboard is None:
+            return None
+        if not hasattr(dashboard, "bricks_dict"):
+            dashboard = pw.Bricks({dashboard.get_label(): dashboard})
+        return dashboard
 
     def plot_normalization_article_dashboard(self) -> object | None:
         """Show AUTO selection and available score-aligned diagnostics.
 
-        Two rows retain readable article typography: selection, QC RLE and
-        shared legends above QC variance, QC structure and sample preservation.
-        All diagnostics consume saved 1.5 payloads without fitting new models.
+        The first row shows ranking, component scores and shared legends.
+        Four score-aligned diagnostics occupy the second row and consume
+        saved plot inputs.
         """
         try:
             import patchworklib as pw
@@ -301,46 +350,61 @@ class NormalizationDashboardMixin:
             return None
 
         pw.clear()
-        # Three columns avoid squeezing six panels into one manuscript row.
-        # The shared finalizer sets the total width without shrinking fonts.
-        panel_height = max(pu.ARTICLE_PANEL_HEIGHT_IN, 2.1)
-        panel_size = pu.article_brick_size(1.72, panel_height)
+        panel_height = pu.ARTICLE_PANEL_HEIGHT_IN
+        summary_height = max(2.1, 0.28 * len(auto_summary) + 0.3)
+        panel_size = pu.article_brick_size(1.45, panel_height)
 
         summary_ax = self.plot_normalization_score_summary(
             auto_summary=auto_summary,
-            figsize=panel_size,
+            figsize=pu.article_brick_size(2.2, summary_height),
             show_legend=False,
         )
         if summary_ax is not None:
             self._apply_article_panel_format(
                 summary_ax,
-                title="AUTO Normalization\nMethod Selection",
+                title="Normalization score\ncontributions",
             )
 
+        component_ax = pw.Brick(
+            figsize=pu.article_brick_size(2.25, summary_height),
+            label="article_normalization_component_scorecard",
+        )
+        scorecard = self.plot_normalization_component_scorecard(
+            auto_summary=auto_summary, ax=component_ax
+        )
+        if scorecard is not None and component_ax.axison:
+            self._apply_article_panel_format(
+                component_ax, title="Component scores"
+            )
+        else:
+            component_ax.set_visible(False)
+            component_ax = None
+
         diagnostics = {}
-        for key, label, title, draw in (
+        _, component_labels, _ = self._normalization_score_component_style()
+        for key, label, component, draw in (
             (
                 "QC_Alignment",
                 "article_normalization_rle",
-                "QC RLE\nAlignment Change",
+                "rle_alignment_change_score",
                 self._plot_qc_rle_boxplot,
             ),
             (
                 "QC_Variance",
                 "article_normalization_variance",
-                "QC Variance\nStabilization",
+                "variance_stabilization_score",
                 self._plot_qc_variance_stabilization,
             ),
             (
                 "QC_Structure",
                 "article_normalization_structure",
-                "QC Structure\nDistance Change",
+                "qc_structure_change_score",
                 self._plot_qc_structure_improvement,
             ),
             (
                 "Sample_Structure",
                 "article_normalization_sample_structure",
-                "Sample Structure\nPreservation",
+                "sample_structure_score",
                 self._plot_sample_structure_preservation,
             ),
         ):
@@ -351,13 +415,14 @@ class NormalizationDashboardMixin:
                 result = draw(ax=panel, show_legend=False, article_compact=True)
             if result is None:
                 continue
+            title = textwrap.fill(
+                component_labels[component], width=19, break_long_words=False
+            )
             self._apply_article_panel_format(panel, title=title)
-            if key == "QC_Structure":
-                panel.set_ylabel("QC distance (log scale)")
             diagnostics[key] = panel
 
         legend_ax = pw.Brick(
-            figsize=panel_size,
+            figsize=pu.article_brick_size(1.55, summary_height),
             label="article_normalization_legend",
         )
         legend = self.plot_normalization_article_legend(
@@ -365,19 +430,32 @@ class NormalizationDashboardMixin:
             diagnostic_panels=set(diagnostics),
             show_score_components=summary_ax is not None,
         )
-        panels = [
-            panel
-            for panel in (
-                summary_ax,
-                diagnostics.get("QC_Alignment"),
-                legend,
-                diagnostics.get("QC_Variance"),
-                diagnostics.get("QC_Structure"),
-                diagnostics.get("Sample_Structure"),
+        previous_margin = pw.param.get("margin", 0.5)
+        try:
+            pw.param["margin"] = 0.12
+            summary = self._compose_normalization_panels(
+                [
+                    panel
+                    for panel in (summary_ax, component_ax, legend)
+                    if panel is not None
+                ],
+                max_columns=3,
             )
-            if panel is not None
-        ]
-        dashboard = self._compose_normalization_panels(panels, max_columns=3)
-        if dashboard is None:
-            return None
-        return self._finalize_article_dashboard(dashboard)
+            diagnostic_row = self._compose_normalization_panels(
+                list(diagnostics.values()), max_columns=4
+            )
+            if summary is not None and diagnostic_row is not None:
+                dashboard = pw.vstack(
+                    diagnostic_row,
+                    summary,
+                    direction="t",
+                    margin=0.20,
+                    adjust_height=False,
+                )
+            else:
+                dashboard = summary if summary is not None else diagnostic_row
+            if dashboard is None:
+                return None
+            return self._finalize_article_dashboard(dashboard)
+        finally:
+            pw.param["margin"] = previous_margin

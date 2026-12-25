@@ -1,9 +1,11 @@
-"""Tests for single-record logging in standalone pi-metaboqc sessions."""
+"""Check logging initialization, stage labels and context restoration."""
 
 import os
 import subprocess
 import sys
 from pathlib import Path
+
+from tests.runtime_fixtures import check_backend_label as _check_backend_label
 
 
 def test_init_replaces_loguru_default_sink_for_standalone_sessions() -> None:
@@ -61,3 +63,8 @@ def test_pypandoc_standard_logs_are_routed_through_loguru() -> None:
     assert completed.stdout.count(marker) == 1
     assert "WARNING" in completed.stdout
     assert marker not in completed.stderr
+
+
+def test_stage_logs_and_timing_share_backend():
+    """Carry the Python backend label through the inner and timing logs."""
+    _check_backend_label("python", "[PYTHON]")

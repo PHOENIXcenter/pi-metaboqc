@@ -27,6 +27,7 @@ class MethodSpec:
     options: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        """Store an immutable copy of the method options."""
         object.__setattr__(
             self, "options", MappingProxyType(dict(self.options))
         )
@@ -95,4 +96,5 @@ class MethodRegistry:
         return str(value).strip()
 
     def __iter__(self):
+        """Yield method specifications in registration order."""
         return iter(self._specs)

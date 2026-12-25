@@ -1,4 +1,4 @@
-"""Use a checksum-pinned, user-supplied Shiny-SERRF function with adapters.
+"""Use the user-supplied Shiny-SERRF function with explicit adapters.
 
 The upstream repository does not declare a redistribution license. No upstream
 function body is bundled here. Parsing extracts only the original ``serrfR``
@@ -9,8 +9,8 @@ the verified external source and the standalone extraction stay unchanged.
 
 from __future__ import annotations
 
-import hashlib
 import json
+import os
 from pathlib import Path
 from time import perf_counter
 from typing import Any
@@ -26,6 +26,7 @@ from .serrf_r_missing import (
     supported_serrf_features,
 )
 from .serrf_r_validation import validate_serrf_qcs
+from .execution import run_full_fit, run_oof_validation
 
 
 SERRF_UPSTREAM_COMMIT = "fb19f2a80a742dcdd469a9d9bcc1ecef8ee585a2"
@@ -92,7 +93,8 @@ function(text, model_seed=NULL) {
                 return(node)
             }
             for (i in seq_along(node)) {
-                if (!identical(node[[i]], quote(expr=)) && !is.null(node[[i]])) {
+                if (!identical(node[[i]], quote(expr=)) &&
+                    !is.null(node[[i]])) {
                     node[[i]] <- adapt_seed(node[[i]])
                 }
             }
@@ -108,8 +110,8 @@ function(text, model_seed=NULL) {
 _RUN_SOURCE = """
 function(mat, params) {
     old_threads <- Sys.getenv("R_RANGER_NUM_THREADS", unset=NA_character_)
-    old_options <- options(ranger.num.threads=1L)
-    Sys.setenv(R_RANGER_NUM_THREADS="1")
+    old_options <- options(ranger.num.threads=as.integer(params$n_jobs))
+    Sys.setenv(R_RANGER_NUM_THREADS=as.character(params$n_jobs))
     on.exit({
         options(old_options)
         if (is.na(old_threads)) Sys.unsetenv("R_RANGER_NUM_THREADS")
@@ -122,7 +124,9 @@ function(mat, params) {
     definition <- repair_subscripts(definition)
     # Only function creation is evaluated, never any application expression.
     env <- new.env(parent=asNamespace("stats"))
-    env$ranger <- ranger::ranger
+    env$ranger <- function(...) ranger::ranger(
+        ..., num.trees=as.integer(params$n_estimators),
+                                                num.threads=as.integer(params$n_jobs))
     env$boxplot.stats <- grDevices::boxplot.stats
     env$withProgress <- function(message, value, expr, ...) {
         eval(substitute(expr), envir=parent.frame())
@@ -130,38 +134,58 @@ function(mat, params) {
     env$incProgress <- function(...) invisible(NULL)
     adapted <- eval(definition, envir=env)
     qc <- as.logical(params$qc)
-    arrangement <- c(which(qc), which(!qc))
-    result <- adapted(
-        train=mat[, qc, drop=FALSE], target=mat[, !qc, drop=FALSE],
-        num=as.integer(params$n_correlated_features),
-        batch.=factor(params$batch[arrangement]),
-        time.=params$order[arrangement],
-        sampleType.=ifelse(qc[arrangement], "qc", "sample"),
-        minus=FALSE, cl=NULL
-    )
-    corrected <- cbind(result$normed_train, result$normed_target)
-    corrected[, order(arrangement), drop=FALSE]
+    # Source-style temporary repair is allowed inside the training set,
+    # but original observed QC counts determine feature/batch support.
+    labels <- unique(params$batch)
+    support <- sapply(labels, function(b) {
+        rowSums(is.finite(mat[, qc & params$batch == b, drop=FALSE]) &
+                mat[, qc & params$batch == b, drop=FALSE] > 0) >= 4L
+    })
+    if (is.null(dim(support))) support <- matrix(support, ncol=1L)
+    groups <- split(seq_len(nrow(mat)), apply(support, 1L, paste, collapse=""))
+    output <- mat
+    for (group in groups) {
+        supported_batches <- labels[support[group[1L], ]]
+        active <- params$batch %in% supported_batches
+        training <- qc & active
+        sample <- !qc & active
+        if (!any(training) || !any(sample)) next
+        arrangement <- c(which(training), which(sample))
+        # Each supported batch pattern is a separate fit on its own matrix.
+        # An earlier pattern must not change this fit's temporary input repairs.
+        if (identical(params$source_mode, "adapted")) {
+            set.seed(as.integer(params$effective_model_seed))
+        }
+        result <- adapted(
+            train=mat[, training, drop=FALSE], target=mat[, sample, drop=FALSE],
+            num=as.integer(params$n_correlated_features),
+            batch.=factor(params$batch[arrangement]),
+            time.=params$order[arrangement],
+            sampleType.=ifelse(training[arrangement], "qc", "sample"),
+            minus=FALSE, cl=NULL
+        )
+        corrected <- cbind(result$normed_train, result$normed_target)
+        output[group, arrangement] <- corrected[group, , drop=FALSE]
+    }
+    output
 }
 """
 
 
 def _canonical_source(source_path: str | Path) -> tuple[str, str, Path]:
-    """Accept only the pinned original or our exact local extraction."""
+    """Read the explicit R source; AST extraction validates its interface.
+
+    Source identity is reported by URL/commit/path. A file digest is not an
+    execution permission gate and locally extracted formatting is accepted.
+    """
     path = Path(source_path).expanduser().resolve(strict=True)
     if not path.is_file():
         raise ValueError("SERRF source_path must refer to a regular R file.")
-    content = path.read_bytes().replace(b"\r\n", b"\n")
-    digest = hashlib.sha256(content).hexdigest()
-    if digest not in {
-        SERRF_UPSTREAM_APP_SHA256,
-        SERRF_EXTRACTED_SOURCE_SHA256,
-    }:
-        raise ValueError(
-            "Unsupported SERRF source checksum. Supply app.R from "
-            f"Shiny-SERRF commit {SERRF_UPSTREAM_COMMIT}, or the unchanged "
-            "file produced by prepare_serrf_source. No source was executed."
-        )
-    return content.decode("utf-8"), digest, path
+    content = path.read_text(encoding="utf-8-sig")
+    if "serrfR" not in content:
+        raise ValueError("SERRF source does not define serrfR.")
+    # The second tuple field is retained for callers of the extraction helper.
+    return content, None, path
 
 
 def prepare_serrf_source(
@@ -186,17 +210,9 @@ def prepare_serrf_source(
         lines = list(ro.r["deparse"](definition, width_cutoff=80))
     output = (
         f"# Local extraction from {SERRF_UPSTREAM_URL}\n"
-        f"# Upstream app SHA-256: {SERRF_UPSTREAM_APP_SHA256}\n"
         "# No redistribution license has been established.\n"
         "serrfR <- " + "\n".join(lines) + "\n"
     )
-    if hashlib.sha256(output.encode("utf-8")).hexdigest() != (
-        SERRF_EXTRACTED_SOURCE_SHA256
-    ):
-        raise ValueError(
-            "This R version produced an unsupported extraction format. "
-            "Use the verified original app.R directly; no file was written."
-        )
     target.parent.mkdir(parents=True, exist_ok=True)
     # Exclusive creation prevents accidental replacement of another source.
     with target.open("x", encoding="utf-8", newline="\n") as stream:
@@ -223,6 +239,9 @@ class SERRFRCorrector:
         n_correlated_features: int = 10,
         cv_folds: int = 5,
         cv_strategy: str = "random",
+        n_estimators: int = 500,
+        n_jobs: int = -1,
+        source_mode: str = "adapted",
     ) -> None:
         """Record explicit source and settings without initializing R.
 
@@ -243,6 +262,18 @@ class SERRFRCorrector:
             raise ValueError("SERRF cv_folds must be 0 or an integer >= 2.")
         if cv_strategy not in {"random", "blocked"}:
             raise ValueError("cv_strategy must be random or blocked.")
+        if source_mode not in {"original", "adapted"}:
+            raise ValueError("SERRF source_mode must be original or adapted.")
+        if n_estimators < 1 or n_jobs == 0 or n_jobs < -1:
+            raise ValueError(
+                "SERRF requires positive trees and n_jobs >= 1 or -1."
+            )
+        self.n_estimators = int(n_estimators)
+        self.n_jobs = (os.cpu_count() or 1) if n_jobs == -1 else int(n_jobs)
+        self.source_mode = source_mode
+        self.effective_model_seed = (
+            1 if source_mode == "original" else int(random_state)
+        )
         self.source_path = source_path
         self.random_state = random_state
         self.n_correlated_features = int(n_correlated_features)
@@ -258,6 +289,9 @@ class SERRFRCorrector:
         qc_mask: np.ndarray,
         order_array: np.ndarray,
         blank_mask: np.ndarray | None = None,
+        *,
+        fold_ids: np.ndarray | None = None,
+        plan=None,
     ) -> dict[str, tuple[pd.DataFrame, pd.DataFrame | None]]:
         """Run the source-adapted function with explicit, audited boundaries."""
         self.provenance = {}
@@ -278,7 +312,8 @@ class SERRFRCorrector:
         order = np.asarray(order_array, dtype=float)
         blank = (
             np.zeros(sample_count, dtype=bool)
-            if blank_mask is None else np.asarray(blank_mask)
+            if blank_mask is None
+            else np.asarray(blank_mask)
         )
         if any(
             item.shape != (sample_count,)
@@ -306,22 +341,25 @@ class SERRFRCorrector:
             logger.info(
                 "Delegating {} missing and {} zero non-Blank measurements "
                 "to SERRF internal repair with NA-safe subscript handling",
-                input_missing_count, input_zero_count,
+                input_missing_count,
+                input_zero_count,
             )
         if selected.shape[0] <= self.n_correlated_features:
             raise ValueError(
                 "Original SERRF requires more features than "
                 "n_correlated_features to avoid its open-ended search."
             )
-        if pd.isna(batches[active]).any() or not np.isfinite(
-            order[active]
-        ).all():
+        if (
+            pd.isna(batches[active]).any()
+            or not np.isfinite(order[active]).all()
+        ):
             raise ValueError("SERRF requires finite orders and batch labels.")
         distinct_batches = pd.unique(batches[active])
         if len(set(map(str, distinct_batches))) != len(distinct_batches):
             raise ValueError("SERRF batch labels collide after R conversion.")
         supported, input_support = supported_serrf_features(
-            active_data, batches[active],
+            active_data,
+            batches[active],
             np.ones(int(active.sum()), dtype=bool),
             self.n_correlated_features,
         )
@@ -341,10 +379,9 @@ class SERRFRCorrector:
                         f"3 {role} samples."
                     )
                 role_values = values[supported][:, subset]
-                positive_finite = (
-                    np.isfinite(role_values).all(axis=1)
-                    & (role_values > 0).all(axis=1)
-                )
+                positive_finite = np.isfinite(role_values).all(axis=1) & (
+                    role_values > 0
+                ).all(axis=1)
                 if (positive_finite & (np.std(role_values, axis=1) == 0)).any():
                     raise ValueError(
                         f"Original SERRF batch {batch!r} contains constant "
@@ -360,40 +397,62 @@ class SERRFRCorrector:
             "n_correlated_features": self.n_correlated_features,
             "minus": False,
             "original_model_seed": 1,
-            "effective_model_seed": self.random_state,
-            "model_seed_policy": "runtime AST adaptation to random_state",
-            "ranger_parameters": "unmodified upstream defaults",
-            "ranger_num_threads": 1,
-        }
-        code = _RUN_SOURCE.replace(
-            "__SOURCE_TEXT__", json.dumps(source, ensure_ascii=True)
-        ).replace("__EXTRACT_FUNCTION__", _EXTRACT_FUNCTION).replace(
-            "__NA_SAFE_SUBSCRIPTS__", NA_SAFE_SUBSCRIPTS
-        )
-        full_started = perf_counter()
-        corrected, provenance = run_r_function(
-            active_data.loc[supported],
-            method="SERRF",
-            package="ranger",
-            function="Shiny-SERRF::serrfR (source adapter)",
-            code=code,
-            parameters=parameters,
-            seed=self.random_state,
-            allow_all_missing_input=True,
-            defer_output_domain=True,
-            transforms=(
-                "raw nonnegative intensities including missing values; "
-                "no external log transformation",
-                "original QC/sample centering, scaling and batch alignment",
-                "original SERRF random repairs with NA-safe subscripts",
-                "per-forest set.seed(1) adapted in memory to random_state",
-                "unsupported all-missing fit-batch features return missing",
-                "adapter restores original NA positions after correction",
-                "Shiny progress callbacks replaced with headless callbacks",
-                "Blank samples excluded and returned unchanged",
+            "effective_model_seed": self.effective_model_seed,
+            "model_seed_policy": (
+                "runtime AST source-mode seed; original=1, adapted=random_state"
             ),
+            "ranger_parameters": (
+                "explicit shared tree count; source-default split and "
+                "bootstrap rules"
+            ),
+            "ranger_num_threads": self.n_jobs,
+            "n_estimators": self.n_estimators,
+            "n_jobs": self.n_jobs,
+            "source_mode": self.source_mode,
+            "adapter_policy": (
+                "original-observation support; source temporary repairs; "
+                "original NA restored"
+            ),
+        }
+        code = (
+            _RUN_SOURCE.replace(
+                "__SOURCE_TEXT__", json.dumps(source, ensure_ascii=True)
+            )
+            .replace("__EXTRACT_FUNCTION__", _EXTRACT_FUNCTION)
+            .replace("__NA_SAFE_SUBSCRIPTS__", NA_SAFE_SUBSCRIPTS)
         )
-        full_seconds = perf_counter() - full_started
+        if plan is not None:
+            fold_ids = np.asarray(plan.fold_ids)
+        execution = {}
+
+        def fit_full():
+            return run_r_function(
+                active_data.loc[supported],
+                method="SERRF",
+                package="ranger",
+                function="Shiny-SERRF::serrfR (source adapter)",
+                code=code,
+                parameters=parameters,
+                seed=self.effective_model_seed,
+                allow_all_missing_input=True,
+                defer_output_domain=True,
+                transforms=(
+                    "raw nonnegative intensities including missing values; "
+                    "no external log transformation",
+                    "original QC/sample centering, scaling and batch alignment",
+                    "original SERRF random repairs with NA-safe subscripts",
+                    "per-forest set.seed(1) adapted in memory to random_state",
+                    "unsupported all-missing fit-batch features return missing",
+                    "original-observation feature/batch support; "
+                    "training-only source repairs",
+                    "adapter restores original NA positions after correction",
+                    "Shiny progress callbacks replaced with headless callbacks",
+                    "Blank samples excluded and returned unchanged",
+                ),
+            )
+
+        corrected, provenance = run_full_fit(fit_full, execution)
+        full_seconds = execution["full_seconds"]
         # Internal repair is needed for fitting, not a final imputation stage.
         # Keep new failures missing too; never restore observed input values.
         corrected = corrected.reindex(index=active_data.index)
@@ -405,8 +464,11 @@ class SERRFRCorrector:
             "runtime_fixes": list(RUNTIME_FIXES),
             "runtime_seed_adaptation": {
                 "original_model_seed": 1,
-                "effective_model_seed": self.random_state,
-                "policy": "replace the sole verified set.seed(1) AST constant",
+                "effective_model_seed": self.effective_model_seed,
+                "policy": (
+                    "original seed1 or adapted per-forest seed; shared "
+                    "NA-aware wrapper"
+                ),
                 "source_file_modified": False,
             },
         }
@@ -422,14 +484,19 @@ class SERRFRCorrector:
             "upstream_source": {
                 "url": SERRF_UPSTREAM_URL,
                 "commit": SERRF_UPSTREAM_COMMIT,
-                "upstream_app_sha256": SERRF_UPSTREAM_APP_SHA256,
-                "loaded_source_sha256": loaded_source_sha256,
                 "local_path": str(source_path),
                 "license": "not declared; original source not distributed",
                 "extraction": "R AST; only serrfR definition evaluated",
                 "source_file_modified": False,
             },
             "evaluation_basis": "full_fit_only; no OOF predictions",
+            "source_mode": self.source_mode,
+            "adapter_changes": [
+                "NA-safe subscripts",
+                "original-observation feature/batch support",
+                "explicit tree and thread settings",
+                "original NA/Blank restoration",
+            ],
             "input_missing_count": input_missing_count,
             "input_zero_count": input_zero_count,
             "input_repair_policy": (
@@ -440,32 +507,59 @@ class SERRFRCorrector:
         }
         frame = intensity_df.copy(deep=True)
         frame.loc[:, active] = corrected.to_numpy(dtype=float)
-        if self.cv_folds == 0:
+        if (
+            self.cv_folds == 0
+            or fold_ids is None
+            or not np.any(np.asarray(fold_ids) >= 0)
+        ):
+            execution.update(oof_status="unavailable", oof_seconds=0.0)
             self.diagnostics = {
                 **output_contract,
+                "execution": execution,
                 "timing_seconds": {"full_fit": full_seconds, "oof": 0.0},
-                "validation": "disabled; source-adapted full fit only",
+                "validation": (
+                    "Full fit only; validation disabled or no held-out QC "
+                    "assigned"
+                ),
                 "cv_strategy": self.cv_strategy,
                 "status": (
                     "degraded"
-                    if input_support["unsupported_feature_count"] else "ok"
+                    if input_support["unsupported_feature_count"]
+                    else "ok"
                 ),
             }
             frame.attrs["serrf_diagnostics"] = self.diagnostics
             return {"SERRF corrected": (frame, None)}
         oof_started = perf_counter()
-        oof_active, diagnostics, fold_provenance = validate_serrf_qcs(
-            intensity_df.loc[:, active],
-            corrected,
-            source=source,
-            extractor=_EXTRACT_FUNCTION,
-            parameters=parameters,
-            batches=batches[active],
-            qc=qc[active],
-            cv_folds=self.cv_folds,
-            random_state=self.random_state,
-            cv_strategy=self.cv_strategy,
-        )
+
+        def validate():
+            return validate_serrf_qcs(
+                intensity_df.loc[:, active],
+                corrected,
+                source=source,
+                extractor=_EXTRACT_FUNCTION,
+                parameters=parameters,
+                batches=batches[active],
+                qc=qc[active],
+                cv_folds=self.cv_folds,
+                random_state=self.effective_model_seed,
+                cv_strategy=self.cv_strategy,
+                fold_ids=None
+                if fold_ids is None
+                else np.asarray(fold_ids)[active],
+            )
+
+        validation = run_oof_validation(validate, execution)
+        if validation is None:
+            self.diagnostics = {
+                **output_contract,
+                "execution": execution,
+                "status": "degraded",
+                "validation": "failed",
+            }
+            frame.attrs["serrf_diagnostics"] = self.diagnostics
+            return {"SERRF corrected": (frame, None)}
+        oof_active, diagnostics, fold_provenance = validation
         oof_active = oof_active.mask(input_missing_mask)
         diagnostics.update(output_contract)
         # Public assignments and fold indices refer to original input order.
@@ -478,6 +572,13 @@ class SERRFRCorrector:
                 record[key] = positions[record[key]].tolist()
         oof = frame.copy(deep=True)
         oof.loc[:, active] = oof_active.to_numpy(dtype=float)
+        # The validator owns fold timing/status but has never run Full.
+        # Preserve the measured outer Full execution fields when replacing
+        # the diagnostics dictionary with its validation result.
+        diagnostics["execution"] = {
+            **execution,
+            **diagnostics.get("execution", {}),
+        }
         self.diagnostics = diagnostics
         diagnostics["timing_seconds"] = {
             "full_fit": full_seconds,

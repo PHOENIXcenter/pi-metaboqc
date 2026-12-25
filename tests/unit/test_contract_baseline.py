@@ -1,7 +1,7 @@
 """Freeze structured runtime surfaces across the staged payload refactoring.
 
-Phase 0 captured the v1.3.1 dictionaries. Phase 2 narrows ``StageResult`` to
-data and typed audit.
+Stage results expose the data, typed audit and optional frozen AUTO weight
+analysis.
 """
 
 from dataclasses import fields
@@ -18,11 +18,23 @@ def _field_names(data_class: type[object]) -> tuple[str, ...]:
     return tuple(item.name for item in fields(data_class))
 
 
-def test_stage_result_phase2_field_surface_is_explicit() -> None:
-    """Freeze the data-plus-typed-audit result boundary."""
+def test_stage_result_field_surface_is_explicit() -> None:
+    """Expose optional sensitivity while preserving two-argument
+    construction.
+    """
     assert _field_names(StageResult) == (
         "data",
         "audit",
+        "weight_sensitivity",
+        "mask_sensitivity",
+    )
+    assert (
+        StageResult(data=None, audit=DatasetAuditPayload()).weight_sensitivity
+        is None
+    )
+    assert (
+        StageResult(data=None, audit=DatasetAuditPayload()).mask_sensitivity
+        is None
     )
 
 
@@ -36,7 +48,7 @@ def test_dataset_audit_mutable_defaults_are_isolated() -> None:
     assert second.audit.metric_values == {}
 
 
-def test_assessment_diagnostics_v131_field_surface_is_explicit() -> None:
+def test_assessment_diagnostics_field_surface_is_explicit() -> None:
     """Freeze every table and plot input currently returned by assessment."""
     assert _field_names(AssessmentDiagnostics) == (
         "qc_correlation",

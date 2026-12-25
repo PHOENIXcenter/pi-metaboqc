@@ -1,28 +1,31 @@
 """Regression tests for assessment visualization annotations."""
 
-import numpy as np
-import pandas as pd
 import matplotlib.colors as mcolors
 import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
 
 from pimqc.core import MetaboDataset
-from pimqc.plotting.assessment import AssessmentPlotter
 from pimqc.plotting import plot_utils as pu
+from pimqc.plotting.assessment import AssessmentPlotter
 from pimqc.plotting.payloads import AssessmentPlotPayload
+from tests.plot_fixtures import diagnostic_dataset as _dataset
 
 
 def test_rsd_label_uses_payload_value_scale_without_recalculation():
     """Signed VSN coordinates use an explicitly named positive diagnostic."""
-    from tests.unit.test_saved_diagnostics import _dataset
 
     dataset = _dataset()
     dataset = dataset.with_intensity(
         dataset.intensity,
         context_updates={"extra_attrs": {"value_scale": "vsn_glog"}},
     )
-    plotter = AssessmentPlotter(AssessmentPlotPayload(
-        data=dataset, is_multi_batch=False,
-    ))
+    plotter = AssessmentPlotter(
+        AssessmentPlotPayload(
+            data=dataset,
+            is_multi_batch=False,
+        )
+    )
     figure = plotter.plot_rsd_bar(
         {"qc": {"0-10%": 1}, "actual": {">30%": 2}}, "QC", "Sample"
     )

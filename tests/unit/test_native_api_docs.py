@@ -21,9 +21,7 @@ DOCUMENT = ROOT / "docs" / "native_api.md"
 
 def _markdown_anchors(source):
     """Return heading anchors outside fenced code for local navigation."""
-    prose = re.sub(
-        r"^```.*?^```", "", source, flags=re.MULTILINE | re.DOTALL
-    )
+    prose = re.sub(r"^```.*?^```", "", source, flags=re.MULTILINE | re.DOTALL)
     return {
         re.sub(r"[^\w\- ]", "", title.lower()).replace(" ", "-")
         for title in re.findall(r"^#{1,6} (.+)$", prose, re.MULTILINE)
@@ -45,7 +43,7 @@ def test_project_documentation_links():
             base = document.parent
             for prefix in prefixes:
                 if target.startswith(prefix):
-                    target, base = target[len(prefix):], ROOT
+                    target, base = target[len(prefix) :], ROOT
                     break
             if target.startswith(("https://", "http://", "mailto:")):
                 continue
@@ -63,32 +61,13 @@ def test_current_guides_identify_package_version():
     metadata = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     version = re.search(r'^version = "([^"]+)"', metadata, re.MULTILINE)[1]
     for name in (
-        "native_api.md", "r_backend.md", "vscode_conda_troubleshooting_guide.md"
+        "native_api.md",
+        "r_backend.md",
+        "vscode_conda_troubleshooting_guide.md",
     ):
         text = (ROOT / "docs" / name).read_text(encoding="utf-8")
         title = text.splitlines()[0]
         assert version in title, name
-
-
-def test_r_installation_guide_matches_source_pin():
-    """Verify the documented SERRF source identity without loading R."""
-    from pimqc.processing.correction.serrf_r import (
-        SERRF_UPSTREAM_APP_SHA256,
-        SERRF_UPSTREAM_COMMIT,
-    )
-
-    guide = (ROOT / "docs" / "r_backend.md").read_text(encoding="utf-8")
-    assert SERRF_UPSTREAM_APP_SHA256 in guide
-    assert SERRF_UPSTREAM_COMMIT in guide
-    assert ".[test,r]" in guide
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert "](docs/r_backend.md)" in readme
-    assert "BiocManager::install" not in readme
-    for text in (guide, DOCUMENT.read_text(encoding="utf-8")):
-        assert "original_model_seed=1" in text
-        assert "effective_model_seed" in text
-        assert "runtime_seed_adaptation" in text
-        assert "does not change the original model" not in text
 
 
 def _examples():
@@ -221,7 +200,7 @@ def test_reference_headings_and_links():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     prefix = "https://github.com/PHOENIXcenter/pi-metaboqc/blob/main/"
     for path in (
-        "examples/interactive_tutorial.ipynb",
+        "examples/tutorial.ipynb",
         "examples/run_pimqc.py",
         "docs/native_api.md",
     ):
@@ -229,8 +208,9 @@ def test_reference_headings_and_links():
         assert (ROOT / path).is_file()
 
 
-def test_reference_filter_and_normalization_examples(tmp_path, monkeypatch):
+def test_native_filter_and_normalization_examples(tmp_path, monkeypatch):
     """Run native examples; original R examples belong to reference tests."""
+
     def unexpected_r():
         """Keep optional R initialization out of native documentation tests."""
         raise AssertionError("Native documentation smoke must not invoke R")
@@ -247,8 +227,8 @@ def test_reference_filter_and_normalization_examples(tmp_path, monkeypatch):
         index=ids,
     )
     intensity = pd.DataFrame(
-        rng.lognormal(mean=5, sigma=0.1, size=(40, 12)),
-        index=[f"F{i}" for i in range(40)],
+        rng.lognormal(mean=5, sigma=0.1, size=(50, 12)),
+        index=[f"F{i}" for i in range(50)],
         columns=ids,
     )
     dataset = MetaboDataset.from_tables(intensity, samples)
@@ -290,3 +270,93 @@ def test_reference_filter_and_normalization_examples(tmp_path, monkeypatch):
         restored.intensity, namespace["normalized_dataset"].intensity
     )
     assert namespace["restored_audit"].selection["is_auto"] is False
+
+
+def _guide_blocks(name, language="python"):
+    """Extract executable examples from a user guide."""
+    source = (ROOT / name).read_text(encoding="utf-8")
+    return re.findall(
+        rf"^```{language}\n(.*?)^```",
+        source,
+        re.MULTILINE | re.DOTALL,
+    )
+
+
+def test_installation_and_configuration_examples(tmp_path, monkeypatch):
+    """Exercise installed resources and check both configuration layers."""
+    monkeypatch.chdir(tmp_path)
+    quick, = _guide_blocks("docs/installation.md")
+    assert _guide_blocks("README.md") == [quick]
+    state = {}
+    exec(quick, state)
+    assert state["raw"].data.intensity.shape == (376, 466)
+    example, = _guide_blocks("docs/configuration.md")
+    exec(example, state)
+    full, basic = state["params"], state["basic"]
+    assert {
+        (section, name)
+        for section, fields in full.items()
+        for name, value in fields.items()
+        if value != basic[section][name]
+    } == {
+        ("SignalCorrector", "loess_span"),
+        ("SignalCorrector", "serrf_corr_features"),
+    }
+    for config in (full, basic):
+        assert config["WeightSensitivity"]["enabled"]
+        assert config["MissingValueImputer"]["mask_sensitivity"]
+
+
+def test_input_guide_templates_and_tidymass(tmp_path, monkeypatch):
+    """Preserve IDs, align shuffled columns and reject ambiguous exports."""
+    import pytest
+
+    monkeypatch.chdir(ROOT)
+    template, conversion = _guide_blocks("docs/input_data.md")
+    state = {}
+    exec(template, state)
+    matrix = state["raw"].data.intensity
+    assert matrix.index.tolist() == ["001", "1", "F003"]
+    assert matrix.shape == (3, 8)
+    assert matrix.isna().sum().sum() == 2
+    exec(conversion, state)
+    convert = state["convert_tidymass"]
+    samples = state["meta"].rename(columns={"Sample Name": "sample_id"})
+    samples.to_csv(tmp_path / "sample_info.csv", index=False)
+    expected = state["intensity"]
+    variables = pd.DataFrame({"variable_id": expected.index})
+    variables.to_csv(tmp_path / "variable_info.csv", index=False)
+    path = tmp_path / "expression_data.csv"
+    shuffled = expected.iloc[:, ::-1]
+    shuffled.to_csv(path, index_label="variable_id")
+    for named in (True, False):
+        if not named:
+            shuffled.to_csv(path, index=False)
+            with pytest.raises(ValueError, match="verify"):
+                convert(tmp_path)
+        table = convert(tmp_path, verified_row_order=not named)
+        assert table.project_intensity.columns.tolist() == list(expected)
+        assert table.project_intensity.index.tolist() == list(expected.index)
+        np.testing.assert_allclose(table.project_intensity, expected)
+    shuffled.iloc[:, :-1].to_csv(path, index_label="variable_id")
+    with pytest.raises(ValueError, match="sample_id"):
+        convert(tmp_path)
+    shuffled.rename(index={"001": "X"}).to_csv(path, index_label="variable_id")
+    with pytest.raises(ValueError, match="variable IDs"):
+        convert(tmp_path)
+
+
+def test_configuration_fragments_in_guides(tmp_path):
+    """Validate user-facing TOML examples with the project loader."""
+    from pimqc.io import load_pipeline_config
+
+    path = tmp_path / "example.toml"
+    for name in ("input_data", "configuration", "parameter_selection"):
+        blocks = _guide_blocks(f"docs/{name}.md", "toml")
+        assert blocks
+        for block in blocks:
+            if block.startswith("advanced_config"):
+                companion = tmp_path / "pipeline_parameters.advanced.toml"
+                companion.write_text("", encoding="utf-8")
+            path.write_text(block, encoding="utf-8")
+            load_pipeline_config(path)

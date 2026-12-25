@@ -6,6 +6,7 @@ import pandas as pd
 from pimqc.constants import DEFAULT_RANDOM_SEED
 from pimqc.processing.correction import (
     RUVCorrector,
+    RegressionCorrector,
     SERRFCorrector,
     WaveICA2Corrector,
 )
@@ -98,27 +99,12 @@ def test_ruviii_fits_only_nonblank_rows_and_projects_blanks() -> None:
 def test_waveica2_excludes_blank_signal_and_predicts_frozen_artifact() -> None:
     """Exclude blank signal from WaveICA component estimation."""
     rng = np.random.default_rng(DEFAULT_RANDOM_SEED)
-    columns = [f"S{i}" for i in range(12)]
+    columns = [f"S{i}" for i in range(13)]
     data = pd.DataFrame(
         rng.lognormal(mean=5.0, sigma=0.2, size=(5, len(columns))),
         columns=columns,
     )
-    blank_mask = np.array(
-        [
-            False,
-            False,
-            True,
-            False,
-            False,
-            False,
-            False,
-            False,
-            True,
-            False,
-            False,
-            True,
-        ]
-    )
+    blank_mask = np.isin(np.arange(len(columns)), [2, 8, 11])
     changed_blanks = data.copy()
     changed_blanks.loc[:, blank_mask] *= 100.0
     kwargs = {
@@ -153,3 +139,35 @@ def test_waveica2_excludes_blank_signal_and_predicts_frozen_artifact() -> None:
         - data.loc[:, blank_mask].to_numpy(),
     )
     assert list(original_df.columns) == columns
+
+
+def test_regression_interbatch_alignment_keeps_blank_values_unchanged() -> None:
+    """The second correction phase must not rescale Blank observations."""
+    data, qc_mask, blank_mask, order = _blank_policy_data()
+    frame = pd.concat([data, data * 1.2], axis=1, ignore_index=True)
+    batches = np.repeat(["B1", "B2"], data.shape[1])
+    qc = np.tile(qc_mask, 2)
+    blank = np.tile(blank_mask, 2)
+    orders = np.tile(order, 2)
+    engine = RegressionCorrector(
+        "QC-SVR",
+        svr_c=1.0,
+        cv_folds=2,
+        n_jobs=1,
+        regression_backend="threading",
+        global_seed=17,
+    )
+    stages = engine.fit_transform(
+        frame,
+        batches,
+        qc,
+        orders,
+        blank_mask=blank,
+    )
+    for full, oof in stages.values():
+        np.testing.assert_allclose(
+            full.loc[:, blank].to_numpy(),
+            frame.loc[:, blank].to_numpy(),
+            equal_nan=True,
+        )
+        assert oof is None

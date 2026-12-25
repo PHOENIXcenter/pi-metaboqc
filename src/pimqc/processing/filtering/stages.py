@@ -9,6 +9,7 @@ mutable processor or pandas attributes.
 
 from __future__ import annotations
 
+import filecmp
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -121,22 +122,38 @@ class FeatureMissingValueFilter(_FilterStageFacade):
         *,
         sample_result: StageResult[MetaboDataset] | None = None,
         mv_global_tol: float | None = None,
+        batch_absence_policy: str | None = None,
         mv_group_tol: float | None = None,
         mv_qc_tol: float | None = None,
         mnar_group_mv_tol: float | None = None,
         mnar_qc_mv_tol: float | None = None,
         mnar_intensity_pct: float | None = None,
+        joint_test_routing: bool | None = None,
+        missingness_diagnostics: bool | None = None,
+        missingness_diagnostic_profile: str | None = None,
+        missingness_diagnostic_references: list[dict] | None = None,
+        missingness_diagnostic_min_observed: int | None = None,
+        missingness_diagnostic_ks_sim: int | None = None,
+        missingness_diagnostic_permutations: int | None = None,
     ) -> None:
         """Initialize the filter with validated stage-local settings."""
         super().__init__(
             data,
             pipeline_params,
             mv_global_tol=mv_global_tol,
+            batch_absence_policy=batch_absence_policy,
             mv_group_tol=mv_group_tol,
             mv_qc_tol=mv_qc_tol,
             mnar_group_mv_tol=mnar_group_mv_tol,
             mnar_qc_mv_tol=mnar_qc_mv_tol,
             mnar_intensity_pct=mnar_intensity_pct,
+            joint_test_routing=joint_test_routing,
+            missingness_diagnostics=missingness_diagnostics,
+            missingness_diagnostic_profile=missingness_diagnostic_profile,
+            missingness_diagnostic_references=missingness_diagnostic_references,
+            missingness_diagnostic_min_observed=missingness_diagnostic_min_observed,
+            missingness_diagnostic_ks_sim=missingness_diagnostic_ks_sim,
+            missingness_diagnostic_permutations=missingness_diagnostic_permutations,
         )
         self.sample_result = sample_result
 
@@ -168,11 +185,19 @@ class FeatureMissingValueFilter(_FilterStageFacade):
             allowed_override_keys=frozenset(
                 {
                     "mv_global_tol",
+                    "batch_absence_policy",
                     "mv_group_tol",
                     "mv_qc_tol",
                     "mnar_group_mv_tol",
                     "mnar_qc_mv_tol",
                     "mnar_intensity_pct",
+                    "joint_test_routing",
+                    "missingness_diagnostics",
+                    "missingness_diagnostic_profile",
+                    "missingness_diagnostic_references",
+                    "missingness_diagnostic_min_observed",
+                    "missingness_diagnostic_ks_sim",
+                    "missingness_diagnostic_permutations",
                 }
             ),
         )
@@ -190,6 +215,8 @@ class FeatureQualityFilter(_FilterStageFacade):
         missingness_metadata: pd.DataFrame | pd.Series | None = None,
         qc_rsd_tol: float | None = None,
         blank_qc_ratio_tol: float | None = None,
+        rescued_qc_rsd_policy: str | None = None,
+        joint_test_routing: bool | None = None,
     ) -> None:
         """Initialize the filter with validated stage-local settings."""
         super().__init__(
@@ -197,6 +224,8 @@ class FeatureQualityFilter(_FilterStageFacade):
             pipeline_params,
             qc_rsd_tol=qc_rsd_tol,
             blank_qc_ratio_tol=blank_qc_ratio_tol,
+            rescued_qc_rsd_policy=rescued_qc_rsd_policy,
+            joint_test_routing=joint_test_routing,
         )
         self.missingness_metadata = missingness_metadata
 
@@ -210,13 +239,18 @@ class FeatureQualityFilter(_FilterStageFacade):
         if isinstance(metadata, pd.Series):
             labels = metadata
         elif isinstance(metadata, pd.DataFrame):
-            if {"imputation_route", "missingness_type"} & set(metadata.columns):
+            if "quality_route" in metadata.columns:
+                labels = metadata["quality_route"]
+            elif {"imputation_route", "missingness_type"} & set(
+                metadata.columns
+            ):
                 labels = routes_from_metadata(metadata, strict=False)
             elif "Stage1_Status" in metadata.columns:
                 labels = metadata["Stage1_Status"]
             else:
                 raise ValueError(
-                    "missingness_metadata must contain 'imputation_route', "
+                    "missingness_metadata must contain 'quality_route', "
+                    "'imputation_route', "
                     "legacy 'missingness_type', or 'Stage1_Status'."
                 )
         else:
@@ -298,7 +332,12 @@ class FeatureQualityFilter(_FilterStageFacade):
             ),
             runtime_overrides=runtime_overrides,
             allowed_override_keys=frozenset(
-                {"qc_rsd_tol", "blank_qc_ratio_tol"}
+                {
+                    "qc_rsd_tol",
+                    "blank_qc_ratio_tol",
+                    "joint_test_routing",
+                    "rescued_qc_rsd_policy",
+                }
             ),
         )
         return runner.run()
@@ -373,6 +412,22 @@ class FilteringOrchestrator:
             output_dir=output_dir,
             **dict(feature_overrides or {}),
         )
+        if output_dir is not None and Path(output_dir).name == "02_MV_Filtered":
+            directory = Path(output_dir)
+            raw_csv = (
+                directory.parent / "01_Raw_Data" / "Raw_Data_Intensity.csv"
+            )
+            filtered_csv = directory / "Filtered_Data_High-MV_Samples.csv"
+            # Zero exclusions can still change column order. Reuse the raw
+            # export
+            # only when the serialized stage matrix is exactly reproducible from
+            # it.
+            if (
+                raw_csv.is_file()
+                and filtered_csv.is_file()
+                and filecmp.cmp(raw_csv, filtered_csv, shallow=False)
+            ):
+                filtered_csv.unlink()
         self.result = FilteringRunResult(sample_result, feature_result)
         return self.result
 

@@ -1,9 +1,5 @@
-"""Responsive missing-value filtering decision flowcharts.
-
-The flowchart topology is selected independently from the outer dashboard
-layout.  Nodes and edges share one normalized coordinate system so changing a
-Patchworklib Brick's physical width changes spacing without detaching arrows
-from their node boundaries.
+"""Draw batch detection, feature routes and study-sample evidence at their
+rendered sizes.
 """
 
 from __future__ import annotations
@@ -11,8 +7,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import matplotlib.patches as mpatches
-import matplotlib.path as mpath
-import matplotlib.pyplot as plt
+from matplotlib.path import Path
+import numpy as np
 import pandas as pd
 
 from .. import plot_utils as pu
@@ -20,350 +16,347 @@ from .. import plot_utils as pu
 
 @dataclass(frozen=True)
 class _FlowNode:
-    """Describe one node in normalized flowchart coordinates."""
-
     key: str
-    x: float
-    y: float
+    column: int
+    row: int
     text: str
-    color: str
-    width: float
-    height: float
-    body_fontsize: float | None = None
-    line_step: float | None = None
+    color: str = "white"
+    diagnostic: bool = False
 
 
-@dataclass(frozen=True)
-class _FlowEdge:
-    """Describe one directed connection between named nodes."""
+def _draw_nodes(ax, nodes, edges, compact):
+    """Measure each text line in display pixels, then size boxes and route
+    arrows.
+    """
+    title_size, body_size = (6.5, 5.5) if compact else (9.5, 8.0)
+    renderer = pu._figure_renderer(ax.figure)
+    pixel = ax.figure.dpi / 72
+    pad_x, pad_y, line_gap = 4 * pixel, 3 * pixel, 1.5 * pixel
+    artists = {}
+    widths, heights = {}, {}
+    for node in nodes:
+        lines = []
+        for i, label in enumerate(node.text.splitlines()):
+            artist = ax.text(
+                0,
+                0,
+                label,
+                ha="center",
+                va="center",
+                fontsize=title_size if i == 0 else body_size,
+                fontweight="semibold" if i == 0 else "normal",
+                color=pu.get_contrast_color(node.color),
+                zorder=4,
+            )
+            lines.append((artist, artist.get_window_extent(renderer)))
+        artists[node.key] = lines
+        widths[node.key] = max(box.width for _, box in lines) + 2 * pad_x
+        heights[node.key] = (
+            sum(box.height for _, box in lines)
+            + (len(lines) - 1) * line_gap
+            + 2 * pad_y
+        )
 
-    source: str
-    target: str
-    style: str = "horizontal"
+    # The evidence row has its own column widths. Quality outcomes align
+    # directly
+    # above/below the gate that produced them.
+    column_centers = {}
+    for diagnostic in (False, True):
+        group = [n for n in nodes if (n.row == 3) == diagnostic]
+        if not group:
+            continue
+        cols = sorted({n.column for n in group})
+        col_widths = [
+            max(widths[n.key] for n in group if n.column == c) for c in cols
+        ]
+        gap = max(
+            5 * pixel, (ax.bbox.width - sum(col_widths)) / (len(cols) + 1)
+        )
+        left = (ax.bbox.width - sum(col_widths) - gap * (len(cols) - 1)) / 2
+        for col, width in zip(cols, col_widths):
+            column_centers[diagnostic, col] = left + width / 2
+            left += width + gap
+    rows = sorted({n.row for n in nodes})
+    row_heights = [
+        max(heights[n.key] for n in nodes if n.row == r) for r in rows
+    ]
+    gap = max(5 * pixel, (ax.bbox.height - sum(row_heights)) / (len(rows) + 1))
+    top = (ax.bbox.height + sum(row_heights) + gap * (len(rows) - 1)) / 2
+    row_centers = {}
+    for row, height in zip(rows, row_heights):
+        row_centers[row] = top - height / 2
+        top -= height + gap
+
+    # Use axes-relative coordinates to keep the text, boxes and arrows together
+    # when the surrounding dashboard is moved by Patchworklib.
+    sx, sy = ax.bbox.width, ax.bbox.height
+    boxes = {}
+    for node in nodes:
+        x, y = column_centers[node.row == 3, node.column], row_centers[node.row]
+        width, height = widths[node.key], heights[node.key]
+        boxes[node.key] = (x, y, width, height)
+        ax.add_patch(
+            mpatches.FancyBboxPatch(
+                ((x - width / 2) / sx, (y - height / 2) / sy),
+                width / sx,
+                height / sy,
+                boxstyle="round,pad=0,rounding_size=0.009",
+                transform=ax.transAxes,
+                facecolor=node.color,
+                edgecolor="#455868" if node.diagnostic else "black",
+                linestyle="--" if node.diagnostic else "-",
+                linewidth=pu.DEFAULT_AXIS_LINEWIDTH,
+                zorder=3,
+                clip_on=False,
+            )
+        )
+        top = y + height / 2 - pad_y
+        for artist, box in artists[node.key]:
+            artist.set_transform(ax.transAxes)
+            artist.set_position((x / sx, (top - box.height / 2) / sy))
+            top -= box.height + line_gap
+
+    for source, target, vertical in edges:
+        x1, y1, w1, h1 = boxes[source]
+        x2, y2, w2, h2 = boxes[target]
+        if vertical:
+            direction = 1 if y2 > y1 else -1
+            start = (x1, y1 + direction * h1 / 2)
+            end = (x2, y2 - direction * h2 / 2)
+            mid = (start[1] + end[1]) / 2
+            vertices = [start, (start[0], mid), (end[0], mid), end]
+        else:
+            start, end = (x1 + w1 / 2, y1), (x2 - w2 / 2, y2)
+            mid = (start[0] + end[0]) / 2
+            vertices = [start, (mid, start[1]), (mid, end[1]), end]
+        path = Path(np.asarray(vertices) / [sx, sy])
+        ax.add_patch(
+            mpatches.FancyArrowPatch(
+                path=path,
+                transform=ax.transAxes,
+                arrowstyle="-|>",
+                color="gray",
+                lw=pu.DEFAULT_GUIDE_LINEWIDTH,
+                mutation_scale=7 if compact else 10,
+                zorder=2,
+                clip_on=False,
+            )
+        )
 
 
 class FilteringFlowchartMixin:
-    """Render group-aware and QC-only filtering decision topologies."""
+    """Draw the decisions and feature counts for each filtering route."""
 
     def _plot_mv_filtering_flowchart(
         self,
-        df: pd.DataFrame,
-        ax: plt.Axes,
-        mnar_group_mv_tol: float | None,
-        mnar_qc_mv_tol: float,
-        active_base_tol: float,
-        has_group_info: bool,
-        mnar_intensity_pct: float = 0.1,
-        margin_left: float = 0.0,
-        margin_right: float = 0.0,
-        margin_top: float = 0.0,
-        margin_bottom: float = 0.0,
-        compact: bool = False,
-    ) -> None:
-        """Draw a responsive missingness-classification flowchart.
-
-        ``has_group_info`` selects a grouped or QC-only topology.  Geometry is
-        expressed on a 0-1 canvas and every arrow endpoint is derived from the
-        final node boundary.  The outer dashboard can therefore use either a
-        compact or full-width Brick without maintaining a second set of edge
-        coordinates.
+        df,
+        ax,
+        mnar_group_mv_tol,
+        mnar_qc_mv_tol,
+        active_base_tol,
+        has_group_info,
+        mnar_intensity_pct=0.1,
+        margin_left=0.0,
+        margin_right=0.0,
+        margin_top=0.0,
+        margin_bottom=0.0,
+        compact=False,
+        global_mv_tol=None,
+    ):
+        """Draw the analytical gates and a separate branch for the study-sample
+        tests.
         """
         df = self._route_tracking(df)
         statuses = df["Stage1_Status"].astype(str)
-        total = len(df)
-        group_mask = statuses.str.contains("Group", na=False)
-        count_group = int(group_mask.sum())
-        after_group = df.loc[~group_mask]
-        qc_mask = (
-            after_group["Stage1_Status"]
-            .astype(str)
-            .str.contains("QC", na=False)
+        group_mask = df.get(
+            "Group_Rescue_Flag", statuses.str.contains("Group")
+        ).astype(bool)
+        qc_mask = df.get("QC_Rescue_Flag", statuses.str.contains("QC")).astype(
+            bool
         )
-        count_qc = int(qc_mask.sum())
-        after_qc = after_group.loc[~qc_mask]
-        count_mar = int((after_qc["Stage1_Status"] == "R-route").sum())
-        count_inv = int((after_qc["Stage1_Status"] == "INVALID").sum())
-
+        group_only = (group_mask & ~qc_mask).sum()
+        dual = (group_mask & qc_mask).sum()
+        qc_only = (qc_mask & ~group_mask).sum()
+        color_s = pu.get_equivalent_hex(pu.PRIMARY_ACCENT_COLOR, alpha=0.5)
+        color_d = "#f1f5f8"
         ax.axis("off")
-        ax.set_xlim(0.0 - margin_left, 1.0 + margin_right)
-        ax.set_ylim(0.0 - margin_bottom, 1.0 + margin_top)
+        ax.set_xlim(-margin_left, 1 + margin_right)
+        ax.set_ylim(-margin_bottom, 1 + margin_top)
 
-        color_mar = pu.PRIMARY_ACCENT_COLOR
-        color_mnar = pu.get_equivalent_hex(pu.PRIMARY_ACCENT_COLOR, alpha=0.5)
-        color_inv = "tab:gray"
-        color_pass = "white"
-        node_fontsize = 7.0 if compact else (12.0 if has_group_info else 14.0)
-        node_body_fontsize = 5.5 if compact else 10.0
-        flow_linewidth = pu.DEFAULT_AXIS_LINEWIDTH if compact else 1.2
-        arrow_linewidth = pu.DEFAULT_GUIDE_LINEWIDTH if compact else 2.0
-        intensity_label = (
-            f"QC intensity <= {pu.format_percentile_label(mnar_intensity_pct)}"
+        has_batch_gate = "Batch_Absence_Excluded" in df
+        batch_excluded = (
+            int(df["Batch_Absence_Excluded"].sum()) if has_batch_gate else 0
         )
-
+        # The exclusive endpoints account for all features entering MV
+        # filtering.
+        other_excluded = int(statuses.eq("INVALID").sum()) - batch_excluded
+        counts_header = f"Input features\n(n={len(df)})"
+        if global_mv_tol is not None:
+            counts_header += f"\nGlobal MV <= {global_mv_tol:.0%}"
+        nodes = [_FlowNode("raw", 0, 1, counts_header)]
+        edges = []
+        last = "raw"
+        col = 1
+        if has_batch_gate:
+            exclude = df["Batch_Absence_Policy"].eq("exclude").all()
+            remaining = len(df) - batch_excluded
+            nodes.append(
+                _FlowNode(
+                    "batch", col, 1, f"Batch detection\nContinue: {remaining}"
+                )
+            )
+            flag = (
+                f"Excluded: {batch_excluded}"
+                if exclude
+                else f"Flagged: {df['Batch_Absence_Flag'].sum()}"
+            )
+            nodes.append(
+                _FlowNode(
+                    "absent",
+                    col,
+                    0,
+                    f"Zero detections\nQC + study samples\nin ≥1 batch\n{flag}",
+                    "tab:gray" if exclude else color_d,
+                    diagnostic=not exclude,
+                )
+            )
+            edges.extend([("raw", "batch", False), ("batch", "absent", True)])
+            last, col = "batch", col + 1
         if has_group_info:
             group_tol = (
                 active_base_tol
                 if mnar_group_mv_tol is None
                 else mnar_group_mv_tol
             )
-            nodes = [
+            nodes.append(
                 _FlowNode(
-                    "raw",
-                    0.08,
-                    0.50,
-                    f"Raw Features\n(n={total})",
-                    color_pass,
-                    0.14,
-                    0.17,
-                ),
-                _FlowNode(
-                    "group_check",
-                    0.29,
-                    0.50,
+                    "group",
+                    col,
+                    1,
                     "Group Rescue\n"
-                    f"Max MV >= {group_tol * 100:.0f}%\n"
-                    f"Min MV <= {active_base_tol * 100:.0f}%",
-                    color_pass,
-                    0.17,
-                    0.22,
-                ),
-                _FlowNode(
-                    "group_mnar",
-                    0.29,
-                    0.85,
-                    f"S-route Group\n(n={count_group})",
-                    color_mnar,
-                    0.15,
-                    0.14,
-                ),
-                _FlowNode(
-                    "qc_check",
-                    0.50,
-                    0.50,
-                    "QC Rescue\n"
-                    f"QC MV > {mnar_qc_mv_tol * 100:.0f}%\n"
-                    f"{intensity_label}\n"
-                    f"Min group MV <= {active_base_tol * 100:.0f}%",
-                    color_pass,
-                    0.18,
-                    0.28,
-                    body_fontsize=(
-                        pu.DEFAULT_ANNOTATION_FONTSIZE if compact else 10.0
-                    ),
-                    line_step=0.047,
-                ),
-                _FlowNode(
-                    "qc_mnar",
-                    0.50,
-                    0.85,
-                    f"S-route QC\n(n={count_qc})",
-                    color_mnar,
-                    0.15,
-                    0.14,
-                ),
-                _FlowNode(
-                    "eligibility",
-                    0.72,
-                    0.50,
-                    "R-route Eligibility\n"
-                    f"Min group MV <= {active_base_tol * 100:.0f}%",
-                    color_pass,
-                    0.17,
-                    0.20,
-                    body_fontsize=(
-                        pu.DEFAULT_ANNOTATION_FONTSIZE if compact else 10.0
-                    ),
-                    line_step=0.047,
-                ),
-                _FlowNode(
-                    "mar",
-                    0.94,
-                    0.73,
-                    f"R-route\n(n={count_mar})",
-                    color_mar,
-                    0.12,
-                    0.14,
-                ),
-                _FlowNode(
-                    "invalid",
-                    0.94,
-                    0.27,
-                    f"INVALID\n(n={count_inv})",
-                    color_inv,
-                    0.12,
-                    0.14,
-                ),
-            ]
-            edges = [
-                _FlowEdge("raw", "group_check"),
-                _FlowEdge("group_check", "qc_check"),
-                _FlowEdge("group_check", "group_mnar", "vertical"),
-                _FlowEdge("qc_check", "eligibility"),
-                _FlowEdge("qc_check", "qc_mnar", "vertical"),
-                _FlowEdge("eligibility", "mar", "step_h"),
-                _FlowEdge("eligibility", "invalid", "step_h"),
-            ]
-        else:
-            nodes = [
-                _FlowNode(
-                    "raw",
-                    0.10,
-                    0.50,
-                    f"Raw Features\n(n={total})",
-                    color_pass,
-                    0.16,
-                    0.17,
-                ),
-                _FlowNode(
-                    "qc_check",
-                    0.37,
-                    0.50,
-                    "QC Rescue\n"
-                    f"QC MV > {mnar_qc_mv_tol * 100:.0f}%\n"
-                    f"{intensity_label}",
-                    color_pass,
-                    0.20,
-                    0.22,
-                ),
-                _FlowNode(
-                    "qc_mnar",
-                    0.37,
-                    0.85,
-                    f"S-route QC\n(n={count_qc})",
-                    color_mnar,
-                    0.17,
-                    0.14,
-                ),
-                _FlowNode(
-                    "eligibility",
-                    0.66,
-                    0.50,
-                    f"QC MV Check\nQC MV <= {active_base_tol * 100:.0f}%",
-                    color_pass,
-                    0.19,
-                    0.18,
-                ),
-                _FlowNode(
-                    "mar",
-                    0.92,
-                    0.73,
-                    f"R-route\n(n={count_mar})",
-                    color_mar,
-                    0.14,
-                    0.14,
-                ),
-                _FlowNode(
-                    "invalid",
-                    0.92,
-                    0.27,
-                    f"INVALID\n(n={count_inv})",
-                    color_inv,
-                    0.14,
-                    0.14,
-                ),
-            ]
-            edges = [
-                _FlowEdge("raw", "qc_check"),
-                _FlowEdge("qc_check", "eligibility"),
-                _FlowEdge("qc_check", "qc_mnar", "vertical"),
-                _FlowEdge("eligibility", "mar", "step_h"),
-                _FlowEdge("eligibility", "invalid", "step_h"),
-            ]
-
-        rendered_nodes: dict[str, _FlowNode] = {}
-        box_style = "round,pad=0.012,rounding_size=0.018"
-        for node in nodes:
-            patch = mpatches.FancyBboxPatch(
-                (node.x - node.width / 2, node.y - node.height / 2),
-                node.width,
-                node.height,
-                boxstyle=box_style,
-                facecolor=node.color,
-                edgecolor="k",
-                linewidth=flow_linewidth,
-                zorder=3,
-                clip_on=False,
+                    f"Max MV >= {group_tol:.0%}\nMin MV <= "
+                    f"{active_base_tol:.0%}",
+                )
             )
-            ax.add_patch(patch)
-            rendered_nodes[node.key] = node
+            detail = (
+                f"Group only: {group_only}\nGroup + QC: {dual}"
+                if dual
+                else f"(n={group_only})"
+            )
+            nodes.append(
+                _FlowNode(
+                    "s_group", col, 0, f"S-route Group\n{detail}", color_s
+                )
+            )
+            edges.extend([(last, "group", False), ("group", "s_group", True)])
+            last, col = "group", col + 1
+        intensity = pu.format_percentile_label(mnar_intensity_pct)
+        qc_check = (
+            f"QC Rescue\nQC MV > {mnar_qc_mv_tol:.0%}\nQC intensity <= "
+            f"{intensity}"
+        )
+        if has_group_info:
+            qc_check += f"\nMin group MV <= {active_base_tol:.0%}"
+        nodes.append(_FlowNode("qc", col, 1, qc_check))
+        s_qc = "S-route QC only" if dual else "S-route QC"
+        nodes.append(
+            _FlowNode("s_qc", col, 0, f"{s_qc}\n(n={qc_only})", color_s)
+        )
+        edges.extend([(last, "qc", False), ("qc", "s_qc", True)])
+        col += 1
+        check = (
+            f"R-route Eligibility\nMin group MV <= {active_base_tol:.0%}"
+            if has_group_info
+            else f"QC MV Check\nQC MV <= {active_base_tol:.0%}"
+        )
+        nodes.extend(
+            [
+                _FlowNode("check", col, 1, check),
+                _FlowNode(
+                    "r",
+                    col + 1,
+                    1,
+                    f"R-route\n(n={statuses.eq('R-route').sum()})",
+                    pu.PRIMARY_ACCENT_COLOR,
+                ),
+                _FlowNode(
+                    "invalid",
+                    col,
+                    0,
+                    f"Excluded\n(n={other_excluded})",
+                    "tab:gray",
+                ),
+            ]
+        )
+        edges.extend(
+            [
+                ("qc", "check", False),
+                ("check", "r", False),
+                ("check", "invalid", True),
+            ]
+        )
 
-            lines = node.text.splitlines()
-            line_step = node.line_step or (0.055 if has_group_info else 0.060)
-            start_y = node.y + (len(lines) - 1) * line_step / 2
-            text_color = pu.get_contrast_color(node.color)
-            for line_index, line_text in enumerate(lines):
-                is_title = line_index == 0
-                ax.text(
-                    node.x,
-                    start_y - line_index * line_step,
-                    line_text,
-                    ha="center",
-                    va="center",
-                    multialignment="center",
-                    fontsize=(
-                        node_fontsize
-                        if is_title
-                        else (node.body_fontsize or node_body_fontsize)
+        joint = (
+            df.get("joint_test_routing", pd.Series(dtype=bool)).eq(True).any()
+        )
+        if (
+            "Subject_Missingness_Evidence" in df
+            or joint
+            and "subject_test_group" in df
+        ):
+            use = (
+                "Joint-test imputation groups"
+                if joint
+                else "Annotations for review"
+            )
+            nodes.extend(
+                [
+                    _FlowNode(
+                        "subjects",
+                        0,
+                        3,
+                        "Study samples\nScreen observed and\nmissing "
+                        "intensities",
+                        color_d,
+                        True,
                     ),
-                    fontweight="semibold" if is_title else "normal",
-                    color=text_color,
-                    zorder=4,
+                    _FlowNode(
+                        "tests",
+                        1,
+                        3,
+                        "Distribution evidence\nKS: fit to a left-truncated "
+                        "reference\n"
+                        "Cucconi: shifts in location or scale",
+                        color_d,
+                        True,
+                    ),
+                    _FlowNode(
+                        "bh",
+                        2,
+                        3,
+                        f"{use}\nBH per test; reject at q ≤ 0.05",
+                        color_d,
+                        True,
+                    ),
+                ]
+            )
+            edges.extend(
+                [
+                    ("raw", "subjects", True),
+                    ("subjects", "tests", False),
+                    ("tests", "bh", False),
+                ]
+            )
+        elif "Subject_Missingness_Evidence" not in df:
+            nodes.append(
+                _FlowNode(
+                    "no_tests",
+                    0,
+                    3,
+                    "Study-sample evidence\nPaired KS / Cucconi results "
+                    "unavailable",
+                    color_d,
+                    True,
                 )
-
-        def _anchor(node: _FlowNode, side: str) -> tuple[float, float]:
-            if side == "left":
-                return (node.x - node.width / 2, node.y)
-            if side == "right":
-                return (node.x + node.width / 2, node.y)
-            if side == "top":
-                return (node.x, node.y + node.height / 2)
-            if side == "bottom":
-                return (node.x, node.y - node.height / 2)
-            return (node.x, node.y)
-
-        arrow_kwargs = {
-            "arrowstyle": "-|>",
-            "color": "gray",
-            "lw": arrow_linewidth,
-            "mutation_scale": 8 if compact else 15,
-            "zorder": 2,
-            "shrinkA": 0,
-            "shrinkB": 0,
-            "clip_on": False,
-        }
-        for edge in edges:
-            source = rendered_nodes[edge.source]
-            target = rendered_nodes[edge.target]
-            if edge.style == "vertical":
-                if target.y >= source.y:
-                    start = _anchor(source, "top")
-                    end = _anchor(target, "bottom")
-                else:
-                    start = _anchor(source, "bottom")
-                    end = _anchor(target, "top")
-                arrow = mpatches.FancyArrowPatch(
-                    posA=start,
-                    posB=end,
-                    **arrow_kwargs,
-                )
-            elif edge.style == "step_h":
-                start = _anchor(source, "right")
-                end = _anchor(target, "left")
-                mid_x = (start[0] + end[0]) / 2
-                path = mpath.Path(
-                    [start, (mid_x, start[1]), (mid_x, end[1]), end],
-                    [
-                        mpath.Path.MOVETO,
-                        mpath.Path.LINETO,
-                        mpath.Path.LINETO,
-                        mpath.Path.LINETO,
-                    ],
-                )
-                arrow = mpatches.FancyArrowPatch(path=path, **arrow_kwargs)
-            else:
-                arrow = mpatches.FancyArrowPatch(
-                    posA=_anchor(source, "right"),
-                    posB=_anchor(target, "left"),
-                    **arrow_kwargs,
-                )
-            ax.add_patch(arrow)
+            )
+        _draw_nodes(ax, nodes, edges, compact)

@@ -6,6 +6,12 @@ deliverables without exposing report-internal helper functions as public API.
 """
 
 from .models import ReportInput
+from .mask_sensitivity import mask_sensitivity_tables
 from .utils import NarrativeStatsReporter, VisualAssetReporter
 
-__all__ = ["NarrativeStatsReporter", "ReportInput", "VisualAssetReporter"]
+__all__ = [
+    "NarrativeStatsReporter",
+    "ReportInput",
+    "VisualAssetReporter",
+    "mask_sensitivity_tables",
+]

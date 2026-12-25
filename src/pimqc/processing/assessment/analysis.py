@@ -60,6 +60,7 @@ class QualityAssessor(DatasetProcessor):
             "scaling_method",
             "is_outlier_threshold",
             "orf_outlier_threshold",
+            "export_individual_panels",
         }
     )
 
@@ -488,8 +489,9 @@ class QualityAssessor(DatasetProcessor):
 
         When ``output_dir`` is omitted, the complete structured result is
         returned without CSV or visualization side effects. Supplying a
-        directory preserves the established artifacts while returning the same
-        result for downstream in-memory consumers. Call-time settings take
+        directory saves the dashboard, reference charts and sample diagnostics.
+        Set export_individual_panels=True to also export the standalone panels
+        with their requested legend mode. Call-time settings take
         precedence over pipeline configuration and module defaults.
         """
         from .runner import AssessmentStageRunner

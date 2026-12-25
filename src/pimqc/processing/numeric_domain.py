@@ -13,6 +13,30 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from ..statistics.value_scale import resolve_value_scale
+
+
+class ImputationFitError(ValueError):
+    """The training observations cannot support a valid numerical prediction."""
+
+
+def require_raw_correction_scale(frame: pd.DataFrame, *, context: str) -> None:
+    """Reject declared transformed values before raw-intensity evaluation.
+
+    Undeclared inputs retain the public raw-intensity API contract. Scale
+    cannot be inferred from numeric magnitudes: positive log values must
+    not be relabelled as raw, nor should raw outputs be exponentiated twice.
+    Each adapter owns the exact inverse of its internal transformation.
+    """
+    scale = resolve_value_scale(frame.attrs)
+    if scale != "raw_positive":
+        raise ValueError(
+            f"{context} requires raw_positive intensities (unlogged, "
+            f"unscaled); got {scale!r}. "
+            "Apply the exact inverse transformation before correction or "
+            "raw-scale QC-RSD/D-ratio evaluation."
+        )
+
 
 def _aligned(left: pd.DataFrame, right: pd.DataFrame) -> None:
     """Never repair labels or reorder scientific results implicitly."""
@@ -46,21 +70,37 @@ def _affected_cells(frame: pd.DataFrame, mask: np.ndarray) -> list[dict]:
 
 
 def apply_correction_domain(
-    frame: pd.DataFrame, reference: pd.DataFrame
+    frame: pd.DataFrame,
+    reference: pd.DataFrame,
+    *,
+    blank_mask: np.ndarray | None = None,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Convert invalid raw-scale predictions to missing, never to raw data."""
     _aligned(frame, reference)
+    require_raw_correction_scale(reference, context="Correction reference")
+    require_raw_correction_scale(frame, context="Correction output")
     values = frame.to_numpy(dtype=float, copy=True)
     before = reference.to_numpy(dtype=float)
-    observed = np.isfinite(before) & (before > 0)
-    invalid = ~np.isfinite(values) | (values <= 0)
+    blank = (
+        np.zeros(frame.shape[1], dtype=bool)
+        if blank_mask is None
+        else np.asarray(blank_mask, dtype=bool)
+    )
+    if blank.shape != (frame.shape[1],):
+        raise ValueError("blank_mask must align with correction columns.")
+    # Blanks are passthrough observations, never fitted/evaluated responses.
+    values[:, blank] = before[:, blank]
+    observed = np.isfinite(before) & (before > 0) & ~blank[None, :]
+    invalid = (~np.isfinite(values) | (values <= 0)) & ~blank[None, :]
     new_missing = observed & invalid
     report = {
         **inspect_numeric_domain(frame),
         "policy": "nonpositive_to_missing",
         "value_scale": "raw_positive",
+        "evaluation_scale": "raw_positive",
+        "blank_passthrough_count": int(blank.sum() * frame.shape[0]),
         "invalid_count": int(invalid.sum()),
-        "input_missing_count": int((~observed).sum()),
+        "input_missing_count": int((~observed & ~blank[None, :]).sum()),
         "new_missing_count": int(new_missing.sum()),
         "observed_reference_count": int(observed.sum()),
         "valid_observed_count": int((observed & ~invalid).sum()),
@@ -113,12 +153,16 @@ def repair_imputed_log_values(
         if (target & ~missing).any():
             raise ValueError("Imputation targets must be missing in training.")
     if not np.isfinite(values[target]).all():
-        raise ValueError("Imputation produced nonfinite target predictions.")
+        raise ImputationFitError(
+            "Imputation produced nonfinite target predictions."
+        )
     with np.errstate(over="ignore", invalid="ignore"):
         reconstructed = np.expm1(values[target] * np.log(2.0))
         raw_training = np.expm1(training * np.log(2.0))
     if not np.isfinite(reconstructed).all():
-        raise ValueError("Imputation inverse produced nonfinite intensities.")
+        raise ImputationFitError(
+            "Imputation inverse produced nonfinite intensities."
+        )
     invalid = target & (values <= 0)
     fallback_count = 0
     floors = []
@@ -136,12 +180,12 @@ def repair_imputed_log_values(
                 positive = role_positive
                 fallback_count += int(positions.sum())
             if not positive.size:
-                raise ValueError(
+                raise ImputationFitError(
                     f"No positive training evidence for sample role {role!r}."
                 )
             floor = float(positive.min() / 2.0)
             if not np.isfinite(floor) or floor <= 0:
-                raise ValueError(
+                raise ImputationFitError(
                     "Positive imputation floor is unrepresentable."
                 )
             values[row, positions] = np.log1p(floor) / np.log(2.0)

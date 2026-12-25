@@ -50,23 +50,27 @@ def paired_wilcoxon_pvalue(
 
 def calculate_rle_diagnostics(
     stages: list[tuple[str, pd.DataFrame]],
+    *,
+    qc_residuals: dict[str, pd.DataFrame] | None = None,
 ) -> dict[str, dict]:
     """Return compact per-stage RLE summaries and paired QC significance."""
     plot_records = []
     sample_metric_values: dict[str, dict[str, pd.Series]] = {}
     for label, obj in stages:
-        log_d = su._extract_log2_target(obj)
-        if log_d is None or log_d.empty:
-            continue
-
-        qc_cols = su._role_columns(obj, "QC sample", "QC").intersection(
-            log_d.columns
-        )
-        if len(qc_cols) < 2:
-            continue
-
-        global_feature_median = log_d.median(axis=1)
-        qc_rle = log_d[qc_cols].astype(float).sub(global_feature_median, axis=0)
+        if qc_residuals is None:
+            log_d = su._extract_log2_target(obj)
+            if log_d is None or log_d.empty:
+                continue
+            qc_cols = su._role_columns(obj, "QC sample", "QC").intersection(
+                log_d.columns
+            )
+            if len(qc_cols) < 2:
+                continue
+            qc_rle = log_d[qc_cols].sub(log_d.median(axis=1), axis=0)
+        else:
+            qc_rle = qc_residuals.get(label)
+            if qc_rle is None or qc_rle.empty:
+                continue
         qc_rle = qc_rle.replace([np.inf, -np.inf], np.nan)
 
         sample_medians = qc_rle.median(axis=0).replace(

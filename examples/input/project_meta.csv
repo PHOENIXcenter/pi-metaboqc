@@ -1,0 +1,9 @@
+Sample Name,Sample Type,Batch,Inject Order,Bio Group
+001,Blank,B1,1,
+002,QC,B1,2,
+003,Sample,B1,3,A
+004,Sample,B1,4,B
+005,QC,B1,5,
+006,Sample,B1,6,A
+007,Sample,B1,7,B
+008,QC,B1,8,

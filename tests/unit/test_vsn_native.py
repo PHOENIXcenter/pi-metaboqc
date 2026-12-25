@@ -154,6 +154,7 @@ def test_vsn_parameters_survive_native_stage_audit(tmp_path):
     [
         (np.ones((10, 1)), "two sample"),
         (np.ones((10, 3)), "constant"),
+        (np.arange(120).reshape(40, 3), "42 observed feature"),
         (np.full((10, 3), np.nan), "three observations"),
         (np.full((10, 3), np.inf), "infinite"),
     ],

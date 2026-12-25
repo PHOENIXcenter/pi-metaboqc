@@ -1,7 +1,7 @@
 """Scientific diagnostics are computed once, then survive portable rendering."""
 
-from dataclasses import fields, replace
 import json
+from dataclasses import fields, replace
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -14,7 +14,6 @@ from pimqc import (
     QualityAssessor,
     SignalCorrector,
 )
-from pimqc.core import MetaboDataset
 from pimqc.plotting.assessment import render_assessment_comparison
 from pimqc.plotting.correction import CorrectionPlotter
 from pimqc.plotting.imputation import ImputationPlotter
@@ -22,24 +21,7 @@ from pimqc.plotting.normalization import NormalizationPlotter
 from pimqc.plotting.sample_structure import plot_sample_structure_change_map
 from pimqc.serialization import read_audit_payload, write_audit_payload
 from pimqc.statistics import sample_structure
-
-
-def _dataset():
-    rng = np.random.default_rng(73)
-    names = pd.Index([f"S{i}" for i in range(16)], name="Sample Name")
-    features = pd.Index([f"F{i}" for i in range(30)], name="Metabolite")
-    data = pd.DataFrame(
-        rng.lognormal(5, 0.3, (30, 16)), index=features, columns=names
-    )
-    metadata = pd.DataFrame(
-        {
-            "Sample Type": ["QC", "Sample"] * 8,
-            "Batch": ["B1"] * 16,
-            "Inject Order": np.arange(1, 17),
-        },
-        index=names,
-    )
-    return MetaboDataset.from_tables(data, metadata)
+from tests.plot_fixtures import diagnostic_dataset as _dataset
 
 
 def _forbid(*args, **kwargs):
@@ -69,7 +51,6 @@ def test_saved_audit_renders_without_distance_or_qc_recalculation(
             data,
             base_est="QC-RLSC",
             rlsc_min_qc=3,
-            rlsc_robust=False,
             cv_folds=2,
             n_jobs=1,
         ).run_signal_correction()
@@ -87,6 +68,8 @@ def test_saved_audit_renders_without_distance_or_qc_recalculation(
         "local_trust",
     ]
     assert len(diagnostic["samples"]) == 8
+    assert diagnostic["pair_density"]["counts"].sum() == 8 * 7 // 2
+    assert diagnostic["pair_density"]["n_neighbors"] == 3
     assert np.isfinite(
         diagnostic["metrics"]["sample_structure_composite_preservation"]
     )
@@ -115,6 +98,14 @@ def test_saved_audit_renders_without_distance_or_qc_recalculation(
     elif stage == "imputation":
         plotter = ImputationPlotter(payload)
         metrics, true, pred = audit.candidate_results[audit.selected_method]
+        holdout = metrics["holdout_sample_structure"]
+        assert isinstance(holdout["samples"], pd.DataFrame)
+        assert list(holdout["samples"].columns) == list(
+            diagnostic["samples"].columns
+        )
+        assert metrics["Sample_Structure_Score"] == pytest.approx(
+            holdout["metrics"]["sample_structure_composite_preservation"]
+        )
         dashboard = plotter.plot_imputation_method_dashboard(
             metrics=metrics,
             true_vals=true,
@@ -130,13 +121,30 @@ def test_saved_audit_renders_without_distance_or_qc_recalculation(
         )
     assert dashboard is not None
     if stage == "correction":
-        assert "selected_correction_d_ratio" in dashboard.bricks_dict
-        assert len(dashboard.bricks_dict) == 7
-        d_ratio_ax = dashboard.bricks_dict["selected_correction_d_ratio"]
-        assert any(
-            "Median D-ratio" in text.get_text()
-            for text in d_ratio_ax.texts
+        # The held-out folds have no complete predictions in this small
+        # fixture. A zero gain cannot serve as an observed OOF QC-RSD.
+        evidence = audit.candidate_results[audit.selected_label][
+            "heldout_qc_gain"
+        ]["feature_evidence"]
+        assert evidence and not any(
+            row["complete_prediction"] for row in evidence
         )
+        assert set(dashboard.bricks_dict) == {
+            "correction_eval_summary",
+            "correction_component_scorecard",
+            "correction_dashboard_legend",
+            "selected_correction_qc_performance",
+            "selected_correction_sample_structure",
+        }
+        structure_ax = dashboard.bricks_dict[
+            "selected_correction_sample_structure"
+        ]
+        assert structure_ax.collections[0].get_array().sum() == 8 * 7 // 2
+        qc_ax = dashboard.bricks_dict["selected_correction_qc_performance"]
+        assert [tick.get_text() for tick in qc_ax.get_xticklabels()] == [
+            "QC-RSD",
+            "D-ratio",
+        ]
     plotter.save_and_show_pw(
         dashboard, file_path=str(tmp_path / f"{stage}.svg"), show_plot=False
     )
@@ -148,9 +156,7 @@ def test_saved_audit_renders_without_distance_or_qc_recalculation(
             include_auto_summary=False,
         )
         assert set(method_dashboard.bricks_dict) == {
-            "selected_correction_qc_rsd",
-            "selected_featurewise_qc_rsd_ecdf",
-            "selected_correction_d_ratio",
+            "selected_correction_qc_performance",
             "selected_correction_sample_structure",
         }
         plotter.save_and_show_pw(
@@ -171,7 +177,7 @@ def test_saved_audit_renders_without_distance_or_qc_recalculation(
             tick.get_text()
             for tick in candidates.bricks_dict[
                 "candidate_qc_rsd_comparison"
-            ].get_xticklabels()
+            ].get_yticklabels()
         ]
         assert len(rsd_labels) == 2  # Baseline and one final candidate result.
         assert all("Intra" not in label for label in rsd_labels)
@@ -180,8 +186,8 @@ def test_saved_audit_renders_without_distance_or_qc_recalculation(
             "OOF" not in label and "Full" not in label for label in rsd_labels
         )
         np.testing.assert_allclose(
-            candidates.bricks_dict["candidate_qc_rsd_comparison"].get_xticks(),
-            candidates.bricks_dict["candidate_d_ratio_comparison"].get_xticks(),
+            candidates.bricks_dict["candidate_qc_rsd_comparison"].get_yticks(),
+            candidates.bricks_dict["candidate_d_ratio_comparison"].get_yticks(),
         )
         plotter.save_and_show_pw(
             candidates,
@@ -199,6 +205,35 @@ def test_saved_audit_renders_without_distance_or_qc_recalculation(
         )
         assert "candidate_results" not in wire["fields"]
     plt.close("all")
+
+
+def test_structure_score_uses_study_samples_and_common_scale():
+    """Use the same intensity scale and actual samples for structure
+    comparisons.
+    """
+    data = _dataset()
+    normalizer = DataNormalizer(data)
+    raw = normalizer.frame
+    transformed = raw.copy()
+    subjects = raw.columns.get_level_values("Sample Type") == "Sample"
+    transformed.loc[:, subjects] *= np.linspace(0.7, 1.8, subjects.sum())
+
+    common = sample_structure.calc_sample_structure_preservation(
+        raw, transformed
+    )
+    score = normalizer.calc_auto_norm_candidate_results(transformed)[
+        "sample_structure_score"
+    ]
+    assert 0 < score < 1
+    assert score == pytest.approx(
+        common["sample_structure_composite_preservation"]
+    )
+
+    qc_only = raw.loc[:, ~subjects]
+    missing = sample_structure.calc_sample_structure_preservation(
+        qc_only, qc_only
+    )
+    assert np.isnan(missing["sample_structure_composite_preservation"])
 
 
 def test_sample_structure_scores_and_plot_coordinates_share_one_geometry(

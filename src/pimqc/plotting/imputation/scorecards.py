@@ -16,12 +16,52 @@ from ..components import (
     MetricScorecardRenderer,
     ScoreComponentSpec,
     ScorecardMetricSpec,
+    score_summary_x_upper,
 )
 from ...processing.imputation.methods import IMPUTATION_METHODS
 
 
+from ...statistics.weights import effective_score_weights
+
+
 class ImputationScorecardMixin:
     """Render imputation candidate scores and preservation metrics."""
+
+    def _imputation_score_components(self):
+        card = self.payload.scorecard
+        if (
+            not card.get("default_weights")
+            or "supported_components" not in card
+        ):
+            return []
+        active = effective_score_weights(
+            card["default_weights"],
+            supported_components=card["supported_components"],
+        )
+        return [
+            ScoreComponentSpec(
+                key,
+                label,
+                pu.get_equivalent_hex(color, alpha=alpha),
+                active[key],
+            )
+            for key, label, color, alpha in (
+                (
+                    "reconstruction",
+                    "Masked reconstruction",
+                    pu.PRIMARY_ACCENT_COLOR,
+                    1.0,
+                ),
+                ("distribution", "Distribution fidelity", "tab:gray", 0.75),
+                (
+                    "sample_structure",
+                    "Sample structure preservation",
+                    "tab:gray",
+                    0.5,
+                ),
+            )
+            if key in active and active[key] > 0
+        ]
 
     def plot_imputation_score_summary(
         self,
@@ -45,136 +85,60 @@ class ImputationScorecardMixin:
             if ax is None
             else ax
         )
-        best_key = IMPUTATION_METHODS.canonicalize(
-            selected_method, strict=False
-        )
-        rows = []
-        for method_name, (metrics, _, _) in results_dict.items():
-            rows.append(
-                {
-                    "method": method_name,
-                    "label": IMPUTATION_METHODS.display_name(method_name),
-                    "nrmse_total": metrics.get("NRMSE_Total"),
-                    "reconstruction_score": metrics.get("Reconstruction_Score"),
-                    "distribution_preservation_score": metrics.get(
-                        "Distribution_Preservation_Score"
-                    ),
-                    "sample_structure_score": metrics.get(
-                        "Sample_Structure_Score"
-                    ),
-                    "auto_score": metrics.get("Auto_Score"),
-                    "selected": (
-                        IMPUTATION_METHODS.canonicalize(
-                            method_name, strict=False
-                        )
-                        == best_key
-                    ),
-                }
-            )
-
-        summary_df = pd.DataFrame(rows).replace([np.inf, -np.inf], np.nan)
-        has_auto_score = summary_df["auto_score"].notna().any()
-        if has_auto_score:
-            summary_df = summary_df.dropna(subset=["auto_score"])
-            summary_df = summary_df.sort_values(
-                by=["auto_score", "nrmse_total", "label"],
-                ascending=[False, True, True],
-            ).reset_index(drop=True)
-        else:
-            summary_df = summary_df.dropna(subset=["nrmse_total"])
-            summary_df = summary_df.sort_values(
-                by=["nrmse_total", "label"], ascending=[False, True]
-            ).reset_index(drop=True)
-
-        if summary_df.empty:
+        frame = self._imputation_candidate_frame(results_dict, selected_method)
+        if frame.empty:
             current_ax.axis("off")
             return current_ax
-
-        if has_auto_score:
-            renderer = CandidateScoreRenderer(
-                [
-                    ScoreComponentSpec(
-                        "reconstruction_score",
-                        "Masked reconstruction",
-                        pu.get_equivalent_hex(
-                            pu.PRIMARY_ACCENT_COLOR, alpha=1.0
-                        ),
-                        0.65,
-                    ),
-                    ScoreComponentSpec(
-                        "distribution_preservation_score",
-                        "Distribution fidelity",
-                        pu.get_equivalent_hex("tab:gray", alpha=0.75),
-                        0.20,
-                    ),
-                    ScoreComponentSpec(
-                        "sample_structure_score",
-                        "Sample structure preservation",
-                        pu.get_equivalent_hex("tab:gray", alpha=0.45),
-                        0.15,
-                    ),
-                ]
-            )
+        has_score = frame["auto_score"].notna().any()
+        endpoint = "auto_score" if has_score else "nrmse_total"
+        specs = self._imputation_score_components() if has_score else []
+        if specs:
+            for spec in specs:
+                # The production scorer assigns zero on candidate-specific
+                # missing components.
+                frame[spec.column] = pd.to_numeric(
+                    frame[spec.column], errors="coerce"
+                ).fillna(0)
+            renderer = CandidateScoreRenderer(specs)
             renderer.render(
-                current_ax,
-                summary_df,
-                total_column="auto_score",
+                current_ax, frame, total_column=endpoint, status_column="status"
             )
             if show_legend:
                 current_ax.legend(handles=renderer.legend_handles())
-                self._format_single_legend(
-                    ax=current_ax,
-                    group_title="Imputation score components",
-                    loc="lower right",
-                    bbox_to_anchor=None,
-                    max_item_rows=6,
-                )
-            title = "Auto Imputation Method Selection"
-            xlabel = "Weighted contribution to overall score"
+            xlabel = "Weighted contribution to AUTO score"
         else:
-            y_positions = np.arange(len(summary_df))
-            selected_color = pu.get_equivalent_hex(
-                pu.PRIMARY_ACCENT_COLOR, alpha=1.0
-            )
-            background_color = pu.get_equivalent_hex("tab:gray", alpha=0.75)
-            values = summary_df["nrmse_total"].to_numpy(dtype=float)
+            # Older serialized runs may preserve the total but omit its weights.
+            values = pd.to_numeric(frame[endpoint], errors="coerce")
+            y = np.arange(len(frame))
             current_ax.barh(
-                y_positions,
-                values,
-                color=[
-                    selected_color if row.selected else background_color
-                    for row in summary_df.itertuples()
-                ],
-                edgecolor="k",
-                linewidth=0.5,
-                height=0.58,
+                y, values.fillna(0), color=pu.PRIMARY_ACCENT_COLOR, height=0.58
             )
-            current_ax.set_yticks(y_positions)
-            current_ax.set_yticklabels(
+            current_ax.set_yticks(
+                y,
                 [
-                    f"* {row.label}" if row.selected else str(row.label)
-                    for row in summary_df.itertuples()
-                ]
+                    ("* " if row.selected else "") + row.label
+                    for row in frame.itertuples()
+                ],
             )
             current_ax.invert_yaxis()
-            x_max = float(np.nanmax(values)) if values.size else 1.0
-            current_ax.set_xlim(0, x_max * 1.2 if x_max > 0 else 1.0)
-            for y_index, value in enumerate(values):
+            longest_bar = float(values.max()) if values.notna().any() else 0.0
+            current_ax.set_xlim(0, score_summary_x_upper(longest_bar))
+            for yi, value in enumerate(values):
                 current_ax.text(
-                    min(
-                        value + 0.015,
-                        current_ax.get_xlim()[1] * 0.97,
-                    ),
-                    y_index,
-                    f"{value:.4f}",
+                    (value if np.isfinite(value) else 0) + 0.015,
+                    yi,
+                    f"{value:.3f}" if np.isfinite(value) else "unscored",
                     va="center",
-                    ha="left",
                     fontsize=pu.DEFAULT_ANNOTATION_FONTSIZE,
                 )
-            current_ax.tick_params(axis="y", length=0)
-            title = "R-route Imputer Ranking"
-            xlabel = "NRMSE Total"
-
+            xlabel = (
+                "AUTO score" if has_score else "Total NRMSE (lower is better)"
+            )
+        title = (
+            "Imputation score contributions"
+            if specs
+            else "Reconstruction candidates"
+        )
         self._apply_standard_format(
             ax=current_ax,
             title=title,
@@ -182,6 +146,85 @@ class ImputationScorecardMixin:
             append_stage=False,
         )
         return current_ax
+
+    @staticmethod
+    def _imputation_candidate_frame(results_dict, selected_method):
+        """Use identical candidate labels, status and row order in both
+        panels.
+        """
+        best_key = IMPUTATION_METHODS.canonicalize(
+            selected_method, strict=False
+        )
+        rows = []
+        for name, (metrics, _, _) in results_dict.items():
+            status = metrics.get("status", "ok")
+            label = IMPUTATION_METHODS.display_name(name)
+            if metrics.get("benchmark_role") == "control":
+                label += " (control)"
+            scores = metrics if status == "ok" else {}
+            rows.append(
+                {
+                    "label": label,
+                    "status": status,
+                    "score_note": "incomplete holdout"
+                    if status == "unsupported_holdout"
+                    else "failed",
+                    "selected": IMPUTATION_METHODS.canonicalize(
+                        name, strict=False
+                    )
+                    == best_key,
+                    "nrmse_total": scores.get("NRMSE_Total"),
+                    "auto_score": scores.get("Auto_Score"),
+                    "reconstruction": scores.get("Reconstruction_Score"),
+                    "distribution": scores.get(
+                        "Distribution_Preservation_Score"
+                    ),
+                    "sample_structure": scores.get("Sample_Structure_Score"),
+                }
+            )
+        frame = pd.DataFrame(rows).replace([np.inf, -np.inf], np.nan)
+        if frame.empty:
+            return frame
+        has_score = frame["auto_score"].notna().any()
+        endpoint = "auto_score" if has_score else "nrmse_total"
+        return frame.sort_values(
+            [endpoint, "label"], ascending=[not has_score, True]
+        ).reset_index(drop=True)
+
+    def plot_imputation_component_scorecard(
+        self, results_dict, selected_method, ax
+    ):
+        """Show component scores for the imputation candidates on the axis."""
+        frame = self._imputation_candidate_frame(results_dict, selected_method)
+        if frame.empty:
+            ax.axis("off")
+            return ax
+        labels = {
+            "reconstruction": "Masked\nreconstruction",
+            "distribution": "Distribution\nfidelity",
+            "sample_structure": "Sample structure\npreservation",
+        }
+        supported = self.payload.scorecard.get("supported_components", labels)
+        specs = [
+            ScorecardMetricSpec(
+                key, label, formatter=lambda value: f"{value:.3f}"
+            )
+            for key, label in labels.items()
+            if key in supported
+        ]
+        if not specs:
+            ax.axis("off")
+            return ax
+        MetricScorecardRenderer(specs).render(ax, frame)
+        self._apply_standard_format(
+            ax,
+            title="Component scores",
+            xlabel="",
+            ylabel="",
+            append_stage=False,
+        )
+        ax.tick_params(axis="both", length=0)
+        return ax
 
     def plot_imputation_preservation_scorecard(
         self,
@@ -211,10 +254,15 @@ class ImputationScorecardMixin:
         )
         rows = []
         for method_name, (metrics, _, _) in results_dict.items():
+            label = IMPUTATION_METHODS.display_name(method_name)
+            if metrics.get("benchmark_role") == "control":
+                label += " (control)"
+            if metrics.get("status", "ok") != "ok":
+                metrics = {}
             rows.append(
                 {
                     "method": method_name,
-                    "label": IMPUTATION_METHODS.display_name(method_name),
+                    "label": label,
                     "Jensen-Shannon preservation": metrics.get("JSD_Score"),
                     "Wasserstein preservation": metrics.get(
                         "Wasserstein_Score"
@@ -253,7 +301,6 @@ class ImputationScorecardMixin:
         metric_df = pd.DataFrame(rows).replace([np.inf, -np.inf], np.nan)
         for col in ["auto_score", *metric_cols]:
             metric_df[col] = pd.to_numeric(metric_df[col], errors="coerce")
-        metric_df = metric_df.dropna(subset=metric_cols, how="all")
         metric_df = metric_df.sort_values(
             by=["auto_score", "label"], ascending=[False, True]
         ).reset_index(drop=True)
@@ -270,7 +317,7 @@ class ImputationScorecardMixin:
         ).render(current_ax, metric_df)
 
         dist_color = pu.get_equivalent_hex("tab:gray", alpha=0.75)
-        struct_color = pu.get_equivalent_hex("tab:gray", alpha=0.45)
+        struct_color = pu.get_equivalent_hex("tab:gray", alpha=0.5)
         group_specs = [
             (-0.5, 2.0, "Distribution fidelity", dist_color),
             (1.5, 3.0, "Sample structure preservation", struct_color),
@@ -346,7 +393,7 @@ class ImputationScorecardMixin:
                 label="Distribution fidelity",
             ),
             mpatches.Patch(
-                facecolor=pu.get_equivalent_hex("tab:gray", alpha=0.45),
+                facecolor=pu.get_equivalent_hex("tab:gray", alpha=0.5),
                 edgecolor="k",
                 linewidth=legend_linewidth,
                 label="Sample structure preservation",

@@ -1,0 +1,208 @@
+# Candidate-specific fitting parameters for the demo workflow.
+# General method selection, AUTO scoring, and sensitivity settings are in
+# pipeline_parameters.toml.
+
+[SignalCorrector]
+
+# --- SignalCorrector / QC-RLSC ---
+
+# [Float] LOESS span used when rlsc_span_selection is fixed.
+loess_span = 0.5
+
+# [Integer] LOESS polynomial degree, matching qcrlscR at degree 2.
+loess_degree = 2
+
+# [String] Continuous trace-of-smoother gcv selection, or fixed span.
+rlsc_span_selection = "gcv"
+
+# [Array of Float] GCV span bounds. The R kernel fixes the reference range.
+# Nondefault bounds apply to Python fits.
+rlsc_span_range = [0.05, 0.95]
+
+# [Float] GCV optimizer tolerance matching qcrlscR. Nondefault tolerance
+# applies to Python fits.
+rlsc_gcv_tolerance = 0.0001220703125
+
+# --- SignalCorrector / MetaNorm-rLOESS ---
+
+# [String] Native log2/batchwise-LOESS span selection, using gcv or fixed. GCV
+# follows MetaNorm/fANCOVA. The R worker uses its original defaults.
+rloess_span_selection = "gcv"
+
+# [Float] Native LOESS span used with fixed span selection.
+rloess_span = 0.75
+
+# [Integer] Native robust LOESS iteration count.
+rloess_iterations = 4
+
+# --- SignalCorrector / Cubic spline correction ---
+
+# [String] Spline scope, global or batch. Global uses original numeric
+# injection positions. Batch fits and centers separate batch curves.
+# spline_scope = "global"
+
+# --- SignalCorrector / QC-RFSC ---
+
+# [Integer] Number of trees, shared with statTarget::REGfit. Other forest
+# options configure the Python implementation.
+rf_n_tree = 500
+
+# [Integer] Minimum samples per native forest leaf.
+rf_min_samples_leaf = 1
+
+# [Float] Fraction of predictor features considered for each native split.
+rf_max_features = 1.0
+
+# [Boolean] Bootstrap native forest training samples.
+rf_bootstrap = true
+
+# [String] Batch mode fits within batches with shared OOF. statTarget-global
+# uses the joint original acquisition sequence.
+rfsc_mode = "batch"
+
+# [Integer] Native forest split minimum. Omission uses the reference setting.
+# rf_min_samples_split = 6
+
+# --- SignalCorrector / SERRF ---
+
+# [Integer] Number of trees. Both implementations use tree-level parallelism.
+serrf_n_tree = 500
+
+# [String] R source behavior. Adapted accepts model_seed. Original fixes
+# forest seed 1. The missing-data adapter is recorded separately in
+# provenance.
+serrf_source_mode = "adapted"
+
+# [Integer] Number of correlated predictor features in native SERRF.
+serrf_corr_features = 5
+
+# [String] Accepted legacy joblib backend setting.
+serrf_backend = "loky"
+
+# [String or Integer] Accepted legacy feature-batch scheduling setting.
+serrf_batch_size = "auto"
+
+# [String] Local original Shiny-SERRF source required by the R adapter.
+# serrf_r_source = "C:/R-sources/Shiny-SERRF/app.R"
+
+# --- SignalCorrector / QC-SVR ---
+
+# [String] Native SVR kernel. The rbf kernel matches masscleaner/e1071.
+svr_kernel = "rbf"
+
+# [Float] Native SVR cost. The R reference fixes this at 1.
+svr_c = 1.0
+
+# [Float] Native SVR epsilon. The R reference fixes this at 0.1.
+svr_epsilon = 0.1
+
+# [Float] Native SVR gamma. The R reference fixes this at 1.
+svr_gamma = 1.0
+
+# --- SignalCorrector / RUV-III and QC-RUV ---
+
+# [Integer] Unwanted-factor count shared by original RUV-III and Python
+# QC-RUV. Both backends prefer usable declared internal standards/ORFs. If
+# their count is at most k or their rank is insufficient, each training fit
+# uses all eligible features. RUV-III centers log features before fitting.
+ruv_k = 5
+
+# [Array of String] Optional explicit control feature IDs. Supplied IDs use
+# strict validation and override the automatic IS/ORF fallback policy.
+# ruv_control_features = ["IS_1", "IS_2", "IS_3"]
+
+# [String] Technical-repeat metadata column shared by Python/R adapters.
+# ruv_replicate_column = "Technical Replicate"
+
+# --- SignalCorrector / WaveICA 2.0 ---
+
+# [Integer] Number of independent components.
+waveica_components = 10
+
+# [Float] Remove components with injection-order adjusted R² at or above this value.
+waveica_cutoff = 0.1
+
+# [Float] R stICA weighting. Python uses the reference value 0.
+waveica_alpha = 0.0
+
+# [Integer] At 5 (default), Python uses a rank-10 thin-plate GAM with per-component GCV.
+# Other values request the legacy fixed-knot spline in Python only. R requires 5.
+waveica_spline_knots = 5
+
+# [Integer] Native optimization iteration limit. R uses its original setting.
+waveica_max_iter = 1000
+
+# [Integer] Native wavelet decomposition levels. R uses its original setting.
+# waveica_levels = 3
+
+# --- SignalCorrector / QC eligibility and validation ---
+
+# [Integer] Minimum distinct training injection positions.
+# min_distinct_orders = 4
+
+# [Integer] Native QC-SVR training minimum. A fixed three-QC fit also needs
+# the shared Full minimum set to 3.
+# svr_min_qc = 4
+
+# [Integer] Native batch QC-RFSC minimum. Fixed three-QC fits also need a
+# shared Full minimum of 3, rf_min_samples_split of 2 or 3, and leaf size 1.
+# rfsc_min_qc = 4
+
+# [Integer] Native SERRF minimum. Fixed three-QC fits also need a shared Full
+# minimum of 3 and serrf_min_samples_split of 2 or 3.
+# serrf_min_qc = 4
+
+# [Integer] Native SERRF split minimum.
+# serrf_min_samples_split = 5
+
+# [Integer] QC fold-assignment seed, inherited from Dataset when omitted.
+# fold_seed = 123
+
+# [Integer] Model-training seed, inherited from Dataset when omitted.
+# model_seed = 123
+
+# --- SignalCorrector / Parallelism ---
+
+# [String] Native QC-SVR and batch QC-RFSC parallel backend.
+regression_backend = "loky"
+
+# [String or Integer] Native regression joblib task batch size.
+regression_batch_size = "auto"
+
+[MissingValueImputer]
+
+# --- MissingValueImputer / S-route and left-censored cells ---
+
+# [Float] S-route constant-imputation multiplier, using the historical name.
+mnar_fraction = 0.5
+
+# --- MissingValueImputer / KNN and LLS ---
+
+# [Integer] Number of neighboring samples used by KNN.
+knn_neighbors = 5
+
+# [Integer] Number of neighboring samples used by LLS.
+lls_neighbors = 15
+
+# --- MissingValueImputer / BPCA ---
+
+# [Integer] Number of principal components.
+bpca_components = 2
+
+# [Integer] Maximum EM/Bayesian update steps.
+bpca_max_iter = 100
+
+# [Float] Residual-precision convergence threshold.
+bpca_tol = 0.0001
+
+# --- MissingValueImputer / RF ---
+
+# [Integer] Trees in each RF target forest.
+rf_n_estimators = 100
+
+# [Integer] Maximum iterations of RF reconstruction.
+rf_max_iter = 10
+
+# [Integer] Tree workers per target forest.
+# The Python and R implementations accept the same positive worker count.
+rf_n_jobs = 1

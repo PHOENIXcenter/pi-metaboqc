@@ -23,6 +23,15 @@ from ..sample_structure import plot_sample_structure_change_map
 class NormalizationDiagnosticsMixin:
     """Render distribution, variance, and structure diagnostics."""
 
+    def _selected_normalization_score(self, component: str) -> str | None:
+        """Format a saved AUTO score for its matching QC diagnostic."""
+        for row in self.payload.selection.get("candidate_results") or ():
+            if row.get("selected") and row.get("status") == "ok":
+                score = su.finite_or_nan(row.get(component))
+                if np.isfinite(score):
+                    return f"Component score: {score:.3f}"
+        return None
+
     def _skip_normalization_panel(
         self, ax: plt.Axes, panel: str, reason: str, *, standalone: bool
     ) -> None:
@@ -30,7 +39,9 @@ class NormalizationDiagnosticsMixin:
         warned = getattr(self, "_warned_normalization_panels", set())
         key = (panel, reason)
         if key not in warned:
-            logger.warning("Skipping normalization panel '{}': {}", panel, reason)
+            logger.warning(
+                "Skipping normalization panel '{}': {}", panel, reason
+            )
             warned.add(key)
         self._warned_normalization_panels = warned
         ax.set_visible(False)
@@ -47,6 +58,11 @@ class NormalizationDiagnosticsMixin:
         """
         Plot QC-sample RLE center offset and spread before/after normalization.
         """
+        _, labels, _ = self._normalization_score_component_style()
+        title = labels["rle_alignment_change_score"]
+        score_note = self._selected_normalization_score(
+            "rle_alignment_change_score"
+        )
         if ax is None:
             fig, current_ax = plt.subplots(
                 figsize=pu.article_brick_size(4.0, 4.0)
@@ -63,205 +79,128 @@ class NormalizationDiagnosticsMixin:
             for record in diagnostic.get("rle_records", [])
             if np.isfinite(su.finite_or_nan(record.get("Value")))
         ]
-        pvalues = self.payload.qc_diagnostics.get(
-            "After Norm", {}
-        ).get("rle_pvalues", {})
+        pvalues = self.payload.qc_diagnostics.get("After Norm", {}).get(
+            "rle_pvalues", {}
+        )
 
         annotation_note: str | None = None
         if plot_records:
             plot_df = pd.DataFrame(plot_records)
             metric_order = ["RLE center offset", "RLE spread"]
             stage_order = ["Before Norm", "After Norm"]
-            note_lines = ["Relative change"]
             x_base = np.arange(len(metric_order), dtype=float)
-            bar_width = 0.34
-            offsets = {
-                "Before Norm": -bar_width / 2,
-                "After Norm": bar_width / 2,
-            }
-            bar_label_records = []
-            bar_top_lookup: dict[tuple[str, str], float] = {}
-            bar_label_top_lookup: dict[str, float] = {}
-
+            offsets = {"Before Norm": -0.12, "After Norm": 0.12}
+            point_tops = {metric: 0.0 for metric in metric_order}
+            note_lines = ["Relative change"]
+            summaries = {}
             for stage in stage_order:
                 stage_df = plot_df[plot_df["Stage"].eq(stage)].set_index(
                     "Metric"
                 )
-                values = []
-                lower_errors = []
-                upper_errors = []
-                for metric in metric_order:
-                    value = su.finite_or_nan(
-                        stage_df["Value"].get(metric, np.nan)
-                    )
-                    q25 = su.finite_or_nan(stage_df["Q25"].get(metric, np.nan))
-                    q75 = su.finite_or_nan(stage_df["Q75"].get(metric, np.nan))
+                summaries[stage] = stage_df
+                for index, metric in enumerate(metric_order):
+                    value = su.finite_or_nan(stage_df["Value"].get(metric))
+                    if not np.isfinite(value):
+                        continue
+                    lower = su.finite_or_nan(stage_df["Q25"].get(metric))
+                    upper = su.finite_or_nan(stage_df["Q75"].get(metric))
                     lower_error = (
-                        max(value - q25, 0.0) if np.isfinite(q25) else 0.0
+                        max(value - lower, 0.0) if np.isfinite(lower) else 0.0
                     )
                     upper_error = (
-                        max(q75 - value, 0.0) if np.isfinite(q75) else 0.0
+                        max(upper - value, 0.0) if np.isfinite(upper) else 0.0
                     )
-                    values.append(value)
-                    lower_errors.append(lower_error)
-                    upper_errors.append(upper_error)
-                    bar_top_lookup[(metric, stage)] = (
-                        value + upper_error if np.isfinite(value) else 0.0
+                    current_ax.errorbar(
+                        index + offsets[stage],
+                        value,
+                        yerr=np.array([[lower_error], [upper_error]]),
+                        fmt="o",
+                        color=self.pal[stage],
+                        markeredgecolor="black",
+                        markeredgewidth=pu.DEFAULT_AXIS_LINEWIDTH,
+                        markersize=3.0,
+                        capsize=2.0,
+                        linewidth=pu.DEFAULT_GUIDE_LINEWIDTH,
+                        capthick=pu.DEFAULT_AXIS_LINEWIDTH,
+                        label=stage if index == 0 else None,
+                        zorder=3,
+                    )
+                    point_tops[metric] = max(
+                        point_tops[metric], value + upper_error
                     )
 
-                bar_container = current_ax.bar(
-                    x_base + offsets[stage],
-                    values,
-                    yerr=np.vstack([lower_errors, upper_errors]),
-                    width=bar_width,
-                    color=self.pal[stage],
-                    edgecolor="k",
-                    linewidth=0.5 if article_compact else 1.0,
-                    label=stage,
-                    zorder=3,
-                    error_kw={
-                        "ecolor": "0.20",
-                        "elinewidth": 0.5 if article_compact else 1.0,
-                        "capsize": 2.0 if article_compact else 3.0,
-                        "capthick": 0.5 if article_compact else 1.0,
-                        "zorder": 4,
-                    },
+            y_max = float(
+                np.nanmax(plot_df[["Value", "Q75"]].to_numpy(dtype=float))
+            )
+            y_upper = y_max * 1.28 if y_max > 0 else 1.0
+            # Leave room for the complete marker when the offset is zero.
+            current_ax.set_ylim(-0.035 * y_upper, y_upper)
+            current_ax.set_xlim(-0.5, len(metric_order) - 0.5)
+            current_ax.set_xticks(x_base)
+            current_ax.set_xticklabels(
+                ["Absolute\nmedian RLE", "Interquartile\nrange of RLE"]
+            )
+            for index, metric in enumerate(metric_order):
+                before = su.finite_or_nan(
+                    summaries["Before Norm"]["Value"].get(metric)
                 )
-                for patch, value, upper_error in zip(
-                    bar_container.patches,
-                    values,
-                    upper_errors,
-                    strict=False,
-                ):
-                    bar_label_records.append(
-                        {
-                            "metric": metric,
-                            "stage": stage,
-                            "x": patch.get_x() + patch.get_width() / 2.0,
-                            "value": value,
-                            "y": value + upper_error,
-                        }
+                after = su.finite_or_nan(
+                    summaries["After Norm"]["Value"].get(metric)
+                )
+                if np.isfinite(before) and np.isfinite(after):
+                    current_ax.plot(
+                        [index + offsets[stage] for stage in stage_order],
+                        [before, after],
+                        color="0.65",
+                        linewidth=pu.DEFAULT_GUIDE_LINEWIDTH,
+                        zorder=1,
                     )
-
+                    relative_change = 100.0 * su.relative_change_lower_better(
+                        before, after
+                    )
+                    if np.isfinite(relative_change):
+                        label = (
+                            "Absolute median RLE"
+                            if index == 0
+                            else "Interquartile range of RLE"
+                        )
+                        note_lines.append(f"{label}: {relative_change:.1f}%")
+                p_value = pvalues.get(metric, float("nan"))
+                if np.isfinite(p_value) and score_note is None:
+                    self._add_pairwise_significance(
+                        ax=current_ax,
+                        x_left=index + offsets["Before Norm"],
+                        x_right=index + offsets["After Norm"],
+                        y=point_tops[metric] + y_upper * 0.06,
+                        text=self._pvalue_to_stars(p_value),
+                        height=y_upper * 0.018,
+                    )
             if show_legend:
                 current_ax.legend(loc="best")
                 self._format_single_legend(
                     ax=current_ax,
                     loc="best",
                     bbox_to_anchor=None,
-                    group_title="QC RLE alignment stage",
+                    group_title=f"{title} stages",
                     max_item_rows=6,
                 )
-
-            y_max = float(
-                np.nanmax(plot_df[["Value", "Q75"]].to_numpy(dtype=float))
-            )
-            y_upper = y_max * 1.18 if y_max > 0 else 1.0
-            current_ax.set_ylim(0, y_upper)
-            label_offset = y_upper * 0.018
-            for label_record in bar_label_records:
-                value = su.finite_or_nan(label_record["value"])
-                if not np.isfinite(value):
-                    continue
-                metric = str(label_record["metric"])
-                inside_bar = value > y_upper * 0.12
-                if inside_bar:
-                    text_y = max(value - y_upper * 0.035, value * 0.88)
-                    va = "top"
-                    text_color = "white"
-                    label_top = value
-                else:
-                    text_y = label_record["y"] + label_offset
-                    va = "bottom"
-                    text_color = "0.15"
-                    label_top = text_y + y_upper * 0.025
-                current_ax.text(
-                    label_record["x"],
-                    text_y,
-                    f"{value:.3f}",
-                    ha="center",
-                    va=va,
-                    rotation=0,
-                    rotation_mode="anchor",
-                    fontsize=pu.DEFAULT_ANNOTATION_FONTSIZE,
-                    color=text_color,
-                    zorder=4,
-                )
-                bar_label_top_lookup[metric] = max(
-                    bar_label_top_lookup.get(metric, 0.0),
-                    label_top,
-                )
-            current_ax.set_xlim(-0.5, len(metric_order) - 0.5)
-            current_ax.set_xticks(x_base)
-            current_ax.set_xticklabels(["RLE center\noffset", "RLE\nspread"])
-
-            metric_note_labels = {
-                "RLE center offset": "Center",
-                "RLE spread": "Spread",
-            }
-            for metric in metric_order:
-                before_subset = plot_df[
-                    plot_df["Metric"].eq(metric)
-                    & plot_df["Stage"].eq("Before Norm")
-                ]["Value"]
-                after_subset = plot_df[
-                    plot_df["Metric"].eq(metric)
-                    & plot_df["Stage"].eq("After Norm")
-                ]["Value"]
-                before_value = su.finite_or_nan(
-                    before_subset.iloc[0] if not before_subset.empty else np.nan
-                )
-                after_value = su.finite_or_nan(
-                    after_subset.iloc[0] if not after_subset.empty else np.nan
-                )
-                rel_reduction = 100.0 * su.relative_change_lower_better(
-                    before_value, after_value
-                )
-                if np.isfinite(rel_reduction):
-                    note_lines.append(
-                        f"{metric_note_labels[metric]}: {rel_reduction:.1f}%"
-                    )
-
-            bracket_top = y_upper
-            bracket_height = y_upper * 0.018
-            bracket_gap = y_upper * 0.045
-            for metric_idx, metric in enumerate(metric_order):
-                p_val = pvalues.get(metric, float("nan"))
-                local_bar_top = max(
-                    bar_top_lookup.get((metric, "Before Norm"), 0.0),
-                    bar_top_lookup.get((metric, "After Norm"), 0.0),
-                    bar_label_top_lookup.get(metric, 0.0),
-                )
-                y_level = local_bar_top + bracket_gap
-                bracket_top = max(
-                    bracket_top,
-                    y_level + bracket_height + y_upper * 0.05,
-                )
-                self._add_pairwise_significance(
-                    ax=current_ax,
-                    x_left=x_base[metric_idx] + offsets["Before Norm"],
-                    x_right=x_base[metric_idx] + offsets["After Norm"],
-                    y=y_level,
-                    text=self._pvalue_to_stars(p_val),
-                    height=bracket_height,
-                )
-            current_ax.set_ylim(0, bracket_top)
-            if not article_compact:
-                clean_note_lines = [line for line in note_lines if line]
-                if clean_note_lines:
-                    annotation_note = "\n".join(clean_note_lines)
+            if score_note is not None:
+                annotation_note = score_note
+            elif not article_compact and len(note_lines) > 1:
+                annotation_note = "\n".join(note_lines)
         else:
             return self._skip_normalization_panel(
-                current_ax, "QC RLE Alignment Change",
+                current_ax,
+                title,
                 "no finite QC RLE summaries are available",
                 standalone=ax is None,
             )
 
         self._apply_standard_format(
             ax=current_ax,
-            title="QC RLE Alignment Change",
-            xlabel="QC RLE metric",
-            ylabel="Median value (IQR)",
+            title=title,
+            xlabel="Relative log expression (RLE)",
+            ylabel="Median and interquartile range\nacross QCs",
             append_stage=False,
         )
         if annotation_note is not None:
@@ -285,7 +224,6 @@ class NormalizationDiagnosticsMixin:
         if p_value < 0.05:
             return "*"
         return "ns"
-
 
     @staticmethod
     def _add_pairwise_significance(
@@ -415,6 +353,8 @@ class NormalizationDiagnosticsMixin:
         article_compact: bool = False,
     ) -> plt.Figure | plt.Axes | None:
         """Plot QC mean-dispersion dependence before/after normalization."""
+        _, labels, _ = self._normalization_score_component_style()
+        title = labels["variance_stabilization_score"]
         if ax is None:
             fig, current_ax = plt.subplots(
                 figsize=pu.article_brick_size(4.0, 4.0)
@@ -429,7 +369,9 @@ class NormalizationDiagnosticsMixin:
         stage_records = []
         for label, diagnostic in self.payload.qc_diagnostics.items():
             variance_metrics = diagnostic.get("variance", {})
-            feature_stats = variance_metrics.get("feature_stats", pd.DataFrame())
+            feature_stats = variance_metrics.get(
+                "feature_stats", pd.DataFrame()
+            )
             trend_df = variance_metrics.get("trend", pd.DataFrame())
             if feature_stats.empty or trend_df.empty:
                 continue
@@ -443,13 +385,13 @@ class NormalizationDiagnosticsMixin:
                 {
                     "label": label,
                     "trend": trend_df,
-                    "metrics": variance_metrics,
                 }
             )
 
         if not stage_records:
             return self._skip_normalization_panel(
-                current_ax, "QC Variance Stabilization",
+                current_ax,
+                title,
                 "no finite QC mean-dispersion trend is available; scalar "
                 "scores may still be valid with fewer features",
                 standalone=ax is None,
@@ -495,85 +437,64 @@ class NormalizationDiagnosticsMixin:
                 zorder=4,
             )
 
-        before_metrics = next(
-            (
-                record["metrics"]
-                for record in stage_records
-                if record["label"] == "Before Norm"
-            ),
-            {},
+        before_metrics = self.payload.qc_diagnostics.get("Before Norm", {}).get(
+            "variance", {}
         )
-        after_metrics = next(
-            (
-                record["metrics"]
-                for record in stage_records
-                if record["label"] == "After Norm"
-            ),
-            {},
+        after_metrics = self.payload.qc_diagnostics.get("After Norm", {}).get(
+            "variance", {}
         )
         note_lines = []
+        score_note = self._selected_normalization_score(
+            "variance_stabilization_score"
+        )
         if before_metrics and after_metrics:
-            if article_compact:
-                note_lines.extend(
-                    [
-                        "|rho|: {:.3f} / {:.3f}".format(
-                            before_metrics.get("mean_variance_abs_rho", np.nan),
-                            after_metrics.get("mean_variance_abs_rho", np.nan),
-                        ),
-                        "|slope|: {:.3f} / {:.3f}".format(
-                            before_metrics.get(
-                                "mean_variance_abs_slope", np.nan
-                            ),
-                            after_metrics.get(
-                                "mean_variance_abs_slope", np.nan
-                            ),
-                        ),
-                    ]
-                )
+            if title == "QC repeatability":
+                fields = [
+                    ("Median scaled MAD (75%)", "qc_dispersion_median"),
+                    (r"Intensity–MAD $|\rho|$ (25%)", "mean_variance_abs_rho"),
+                ]
             else:
-                note_lines.extend(
-                    [
-                        "Before / After",
-                        "|rho|: {:.3f} / {:.3f}".format(
-                            before_metrics.get("mean_variance_abs_rho", np.nan),
-                            after_metrics.get("mean_variance_abs_rho", np.nan),
-                        ),
-                        "|slope|: {:.3f} / {:.3f}".format(
-                            before_metrics.get(
-                                "mean_variance_abs_slope", np.nan
-                            ),
-                            after_metrics.get(
-                                "mean_variance_abs_slope", np.nan
-                            ),
-                        ),
-                        "Median dispersion: {:.3f} / {:.3f}".format(
-                            before_metrics.get("qc_dispersion_median", np.nan),
-                            after_metrics.get("qc_dispersion_median", np.nan),
-                        ),
-                    ]
-                )
+                # Historical scoring also used the fitted slope.
+                fields = [
+                    ("Median dispersion", "qc_dispersion_median"),
+                    ("Intensity |rho|", "mean_variance_abs_rho"),
+                    ("|slope|", "mean_variance_abs_slope"),
+                ]
+            note_lines.append("Before / After normalization")
+            for label, key in fields:
+                values = [
+                    su.finite_or_nan(stage.get(key))
+                    for stage in (before_metrics, after_metrics)
+                ]
+                displayed = [
+                    f"{value:.3f}" if np.isfinite(value) else "NA"
+                    for value in values
+                ]
+                separator = ":\n" if article_compact else ": "
+                note_lines.append(f"{label}{separator}{' / '.join(displayed)}")
+        if score_note is not None:
+            note_lines.append(score_note)
         if show_legend:
             current_ax.legend(loc="center right")
             self._format_single_legend(
                 ax=current_ax,
                 loc="center right",
                 bbox_to_anchor=None,
-                group_title="QC variance stabilization stage",
+                group_title=f"{title} stages",
                 max_item_rows=6,
             )
 
         self._apply_standard_format(
             ax=current_ax,
-            title="QC Variance Stabilization",
-            xlabel="Mean QC log2 Intensity",
-            ylabel="QC dispersion",
+            title=title,
+            xlabel="Mean QC intensity (transformed scale)",
+            ylabel="Scaled MAD of QC intensity",
             append_stage=False,
         )
-        clean_note_lines = [line for line in note_lines if line]
-        if clean_note_lines:
+        if note_lines:
             al.add_auto_annotation(
                 ax=current_ax,
-                text="\n".join(clean_note_lines),
+                text="\n".join(note_lines),
                 fontsize=pu.DEFAULT_ANNOTATION_FONTSIZE,
                 bbox=pu.ai_ready_text_bbox(
                     pad=0.25 if article_compact else 0.35
@@ -590,6 +511,11 @@ class NormalizationDiagnosticsMixin:
         article_compact: bool = False,
     ) -> plt.Figure | plt.Axes | None:
         """Plot before/after multivariate QC-distance distributions."""
+        _, labels, _ = self._normalization_score_component_style()
+        title = labels["qc_structure_change_score"]
+        score_note = self._selected_normalization_score(
+            "qc_structure_change_score"
+        )
         if ax is None:
             fig, current_ax = plt.subplots(
                 figsize=pu.article_brick_size(4.0, 4.0)
@@ -615,7 +541,8 @@ class NormalizationDiagnosticsMixin:
         after_summary = summary_by_stage.get("After Norm", {})
         if not before_summary or not after_summary:
             return self._skip_normalization_panel(
-                current_ax, "QC Structure Distance Change",
+                current_ax,
+                title,
                 "before/after QC-distance summaries are unavailable",
                 standalone=ax is None,
             )
@@ -632,8 +559,8 @@ class NormalizationDiagnosticsMixin:
 
         distance_specs = [
             {
-                "label": "Distance to\nQC centroid",
-                "short_label": "Centroid",
+                "label": "Distance to QC\nmedian center",
+                "summary_label": "Distance to QC median center",
                 "before": _clean_distance_series(
                     before_summary.get(
                         "qc_centroid_distance", pd.Series(dtype=float)
@@ -647,8 +574,8 @@ class NormalizationDiagnosticsMixin:
                 "point_limit": None,
             },
             {
-                "label": "QC-QC\npairwise distance",
-                "short_label": "Pairwise",
+                "label": "Pairwise QC\ndistance",
+                "summary_label": "Pairwise QC distance",
                 "before": _clean_distance_series(
                     before_summary.get(
                         "qc_pairwise_distance", pd.Series(dtype=float)
@@ -669,7 +596,8 @@ class NormalizationDiagnosticsMixin:
         ]
         if not distance_specs:
             return self._skip_normalization_panel(
-                current_ax, "QC Structure Distance Change",
+                current_ax,
+                title,
                 "no finite before/after QC-distance values are available",
                 standalone=ax is None,
             )
@@ -678,9 +606,9 @@ class NormalizationDiagnosticsMixin:
         stage_order = ["Before Norm", "After Norm"]
         stage_offsets = {"Before Norm": -0.17, "After Norm": 0.17}
         box_width = 0.22 if article_compact else 0.28
-        box_linewidth = 0.5 if article_compact else 1.25
-        median_linewidth = 0.65 if article_compact else 1.25
-        whisker_linewidth = 0.5 if article_compact else 1.0
+        box_linewidth = pu.DEFAULT_AXIS_LINEWIDTH
+        median_linewidth = pu.DEFAULT_AXIS_LINEWIDTH
+        whisker_linewidth = pu.DEFAULT_AXIS_LINEWIDTH
         all_values: list[np.ndarray] = []
         note_lines = (
             [] if article_compact else ["Median distance (Before / After)"]
@@ -766,19 +694,23 @@ class NormalizationDiagnosticsMixin:
 
             before_median = stage_medians.get("Before Norm", np.nan)
             after_median = stage_medians.get("After Norm", np.nan)
-            if np.isfinite(before_median) and np.isfinite(after_median):
+            if (
+                not article_compact
+                and np.isfinite(before_median)
+                and np.isfinite(after_median)
+            ):
                 improvement = su.relative_change_lower_better(
                     before_median,
                     after_median,
                 )
                 improvement_text = ""
-                if not article_compact and np.isfinite(improvement):
+                if np.isfinite(improvement):
                     improvement_text = (
-                        f"; improvement {100.0 * improvement:+.1f}%"
+                        f" (improvement {100.0 * improvement:+.1f}%)"
                     )
                 note_lines.append(
                     (
-                        f"{spec['short_label']}: "
+                        f"{spec['summary_label']}: "
                         "{:.3f} / {:.3f}{}".format(
                             before_median,
                             after_median,
@@ -799,6 +731,8 @@ class NormalizationDiagnosticsMixin:
             positive_values.size > 0
             and np.nanmax(positive_values) / np.nanmin(positive_values) > 20
         )
+        if score_note is not None:
+            note_lines.append(score_note)
         note_line_count = max(len(note_lines), 1)
         bottom_margin_fraction = min(0.36, 0.10 + 0.035 * note_line_count)
         top_margin_fraction = 0.18
@@ -842,7 +776,7 @@ class NormalizationDiagnosticsMixin:
                 ax=current_ax,
                 loc="best",
                 bbox_to_anchor=None,
-                group_title="QC structure distance stage",
+                group_title=f"{title} stages",
                 max_item_rows=6,
             )
 
@@ -851,8 +785,8 @@ class NormalizationDiagnosticsMixin:
         current_ax.set_xticklabels([spec["label"] for spec in distance_specs])
         self._apply_standard_format(
             ax=current_ax,
-            title="QC Structure Distance Change",
-            xlabel="QC distance metric",
+            title=title,
+            xlabel="",
             ylabel=y_label,
             append_stage=False,
         )
@@ -884,13 +818,16 @@ class NormalizationDiagnosticsMixin:
 
         samples = self.payload.sample_structure.get("samples", pd.DataFrame())
         coordinates = ["scale_shift", "rank_rho"]
-        if (
+        if not self.payload.sample_structure.get("pair_density") and (
             samples.empty
             or not set(coordinates).issubset(samples.columns)
-            or not np.isfinite(samples[coordinates].to_numpy(dtype=float)).all(axis=1).any()
+            or not np.isfinite(samples[coordinates].to_numpy(dtype=float))
+            .all(axis=1)
+            .any()
         ):
             return self._skip_normalization_panel(
-                ax_geom, "Sample Structure Change Map",
+                ax_geom,
+                "Sample structure preservation",
                 "no finite paired sample-structure coordinates are available",
                 standalone=created_fig is not None,
             )
@@ -898,8 +835,10 @@ class NormalizationDiagnosticsMixin:
         plot_sample_structure_change_map(
             ax=ax_geom,
             diagnostics=self.payload.sample_structure,
-            title="Sample Structure Change Map",
+            title="Sample structure preservation",
             compact_style=compact_style,
+            stage="normalization",
+            view="samples" if created_fig else "pairs",
         )
         if created_fig is not None:
             plt.tight_layout()

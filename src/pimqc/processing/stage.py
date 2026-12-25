@@ -13,7 +13,10 @@ from typing import Any, Generic, Mapping, TypeVar, cast
 
 from ..io import ensure_directory
 from ..config.resolution import validate_stage_values
-from ..config.schema import normalize_imputation_route_options
+from ..config.schema import (
+    normalize_imputation_route_options,
+    normalize_spline_options,
+)
 from .audit import AuditPayload
 
 DataT = TypeVar("DataT")
@@ -39,6 +42,10 @@ def validate_runtime_overrides(
     if not overrides:
         return {}
 
+    engine = getattr(processor, "_engine", processor)
+    section = type(engine).__name__
+    if section == "SignalCorrector":
+        overrides = normalize_spline_options(overrides)
     if allowed_override_keys is not None:
         unknown = sorted(set(overrides).difference(allowed_override_keys))
         if unknown:
@@ -49,8 +56,6 @@ def validate_runtime_overrides(
                 f"{type(processor).__name__}: {unknown_text}. "
                 f"Supported options: {supported}."
             )
-    engine = getattr(processor, "_engine", processor)
-    section = type(engine).__name__
     if section == "MissingValueImputer":
         overrides = normalize_imputation_route_options(overrides)
     merged = validate_stage_values(
@@ -90,6 +95,10 @@ def apply_runtime_overrides(
         )
     config.update(overrides)
 
+    refresh_runtime_config = getattr(processor, "_refresh_runtime_config", None)
+    if callable(refresh_runtime_config):
+        refresh_runtime_config()
+
     invalidate = getattr(processor, "_invalidate_cached_properties", None)
     if callable(invalidate):
         invalidate()
@@ -111,6 +120,8 @@ class StageResult(Generic[DataT]):
 
     data: DataT
     audit: AuditPayload
+    weight_sensitivity: dict[str, Any] | None = None
+    mask_sensitivity: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         """Reject values that do not implement the typed audit contract."""
@@ -172,13 +183,26 @@ class StageRunner(ABC, Generic[ProcessorT, DataT]):
         )
         # Complete all calculations before permitting filesystem or plotting
         # side effects, so callers can run a computation-only lifecycle.
-        result = self.compute()
+        from ..runtime.checkpoints import active_checkpoints
+
+        checkpoints = active_checkpoints()
+        if checkpoints is None:
+            result = self.compute()
+            published = False
+            saved = None
+        else:
+            result, published, saved = checkpoints.compute(self)
+        if published:
+            return result
         if self.output_dir is not None:
             self.output_dir = ensure_directory(self.output_dir)
             # Export before rendering because dashboards may refer to the
             # finalized filenames or audit tables.
             self.export(result)
+        if self.output_dir is not None:
             self.render(result)
+        if checkpoints is not None:
+            checkpoints.published(self, saved)
         return result
 
     @abstractmethod

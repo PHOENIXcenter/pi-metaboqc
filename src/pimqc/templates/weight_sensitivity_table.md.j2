@@ -1,0 +1,9 @@
+Each stage rescored its eligible AUTO candidates over the weight grid using the fitted results from this run. The win fraction counts how often the configured winner ranked first across scored grid points.
+
+Table: AUTO selection across weight profiles
+
+| Stage | Configured winner | Scored grid points | Winner fraction |
+| --- | --- | ---: | ---: |
+{% for item in asset_manifest.weight_sensitivity -%}
+| {{ item.stage | capitalize }} | {{ item.winner }} | {{ item.scored_points }} | {{ '%.1f%%' | format(100 * item.win_fraction) if item.win_fraction is number else 'N/A' }} |
+{% endfor %}

@@ -3,7 +3,7 @@
 The root configuration selects Matplotlib's non-interactive backend before
 test modules import plotting code, so integration tests do not require a Tcl/Tk
 desktop runtime. R and rpy2 initialization is scoped to
-``tests/reference/conftest.py``.
+``tests/reference/live/conftest.py``.
 """
 
 from pathlib import Path
@@ -40,7 +40,7 @@ def real_project_data() -> tuple[pd.DataFrame, pd.DataFrame, dict[str, object]]:
     Function scope prevents a stage that mutates a dataframe in place from
     leaking state into a later integration or reference test.
     """
-    from pimqc.io import load_pipeline_config
+    from pimqc.io import load_pipeline_config, read_project_tables
 
     data_dir = (
         Path(__file__).parents[1] / "src" / "pimqc" / "resources" / "demo"
@@ -50,9 +50,11 @@ def real_project_data() -> tuple[pd.DataFrame, pd.DataFrame, dict[str, object]]:
     int_path = data_dir / "project_intensity.csv"
     param_path = data_dir / "pipeline_parameters.toml"
 
-    meta_df = pd.read_csv(meta_path)
-    int_df = pd.read_csv(int_path, index_col=0)
-
     pipeline_params = load_pipeline_config(str(param_path))
+    meta_df, int_df = read_project_tables(
+        meta_path,
+        int_path,
+        sample_name=pipeline_params["Dataset"]["sample_name"],
+    )
 
     return meta_df, int_df, pipeline_params

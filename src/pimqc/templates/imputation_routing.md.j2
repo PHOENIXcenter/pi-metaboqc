@@ -1,0 +1,44 @@
+{% set completion = routing.get('completion') %}
+{% if routing.get('policy') == 'joint_tests' %}
+The paired actual-sample KS and Cucconi groups guided the treatment of original actual-sample gaps. With local support and no documented censoring, reconstruction required rejection by both tests. Other original actual-sample gaps were deferred. QC gaps and gaps introduced by correction used their own support and provenance.
+{% else %}
+The role-aware policy assigned each missing QC or actual-sample cell an action using its origin, the observations available in its batch and role, and any documented censoring evidence. A feature with no observations in an actual-sample group did not enter ordinary reconstruction for that group.
+{% endif %}
+
+{% if completion %}
+{% set delivery = completion.get('delivery_counts', {}) %}
+{% set roles = completion.get('delivery_by_role', {}) %}
+{% if delivery.get('fallback', 0) == 0 and not completion.get('excluded_features') and not completion.get('excluded_samples') %}
+The primary method filled all **{{ completion.original_gap_count }}** gaps{% if roles %} (**{{ roles.get('QC', {}).get('primary', 0) }}** in QC and **{{ roles.get('Subject', {}).get('primary', 0) }}** in actual samples){% endif %}. No fallback was required. The delivery retained every feature and analytical sample.
+{% else %}
+Across **{{ completion.original_gap_count }}** input gaps, primary methods filled **{{ delivery.get('primary', 0) }}** cells and fallback filled **{{ delivery.get('fallback', 0) }}**. The delivery excluded **{{ completion.get('excluded_features', [])|length }}** features and **{{ completion.get('excluded_samples', [])|length }}** analytical samples.
+{% if roles %}
+Table: Final handling of input gaps by sample role (cells)
+
+| Role | Primary | Fallback | Feature excluded | Sample excluded |
+|---|---:|---:|---:|---:|
+{% for role, counts in roles.items() -%}
+| {{ 'Actual sample' if role == 'Subject' else role }} | {{ counts.get('primary', 0) }} | {{ counts.get('fallback', 0) }} | {{ counts.get('excluded_feature', 0) }} | {{ counts.get('excluded_sample', 0) }} |
+{% endfor %}
+{% endif %}
+{% endif %}
+The delivered QC and actual-sample matrix contains no missing values.
+{% elif routing.get('by_role') %}
+Table: Imputation outcomes for input gaps by sample role (cells)
+
+| Role | Reconstructed | Left-censored fill | Retained NA |
+|---|---:|---:|---:|
+{% for role, counts in routing.by_role.items() -%}
+| {{ 'Actual sample' if role == 'Subject' else role }} | {{ counts.get('reconstruction', 0) }} | {{ counts.get('left_censored', 0) }} | {{ counts.get('retained_na', 0) }} |
+{% endfor %}
+{% endif %}
+
+{% if routing.get('fit_feature_count', 0) %}
+The reconstruction models received **{{ routing.fit_feature_count }}** features. The artificial mask covered **{{ routing.masked_feature_count }}** features. **{{ routing.reconstruction_feature_count }}** features had at least one real gap reconstructed.
+{% endif %}
+{% if routing.get('counts', {}).get('left_censored', 0) %}
+Documented original gaps received **{{ imp_strat.get('s_route_method', imp_strat.get('mnar_method')) }}**. The cell audit identifies the evidence source for each application.
+{% endif %}
+{% if routing.get('correction_reconstruction_count', 0) %}
+**{{ routing.correction_reconstruction_count }}** of the reconstructed cells were introduced by correction.
+{% endif %}

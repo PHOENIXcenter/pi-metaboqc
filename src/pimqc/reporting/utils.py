@@ -7,7 +7,9 @@ references and removes intermediate assets after report assembly when required.
 """
 
 import os
+import math
 import re
+import shutil
 from datetime import datetime
 import sys
 
@@ -20,11 +22,20 @@ from tabulate import tabulate
 from loguru import logger
 
 from .models import ReportInput
+from .tables import score_component_label
+from ..config.schema import CORRECTION_COMPLETE_WEIGHTS, CORRECTION_FULL_WEIGHTS
+from ..statistics.sensitivity import reweight_scorecard
+from ..statistics.weights import effective_score_weights
+from .mask_sensitivity import mask_recovery_tables, mask_sensitivity_tables
 from typing import Union, Optional, Dict, Any
 
 # from ..plotting.assembly import stitch_svg_grids as stitch_svg_grids
 from collections.abc import Mapping
 from ..processing.audit import AssessQualityAuditPayload
+from ..processing.correction.methods import CORRECTION_METHODS
+from ..processing.imputation.methods import IMPUTATION_METHODS
+from ..processing.imputation.sensitivity import mask_recovery_from_payload
+from ..processing.normalization.methods import NORMALIZATION_METHODS
 from ..plotting.assessment.comparison import render_assessment_comparison
 
 
@@ -60,7 +71,9 @@ class VisualAssetReporter:
         report_folder: str = "13_Report_Markdown",
         cols: Union[int, str] = "auto",
         show_plot: bool = True,
-    ) -> dict[str, str]:
+        *,
+        stage_results: Mapping | None = None,
+    ) -> dict[str, Any]:
         """
         Draw QA grids from explicit audits using the shared patchwork renderer.
         """
@@ -72,10 +85,122 @@ class VisualAssetReporter:
             cols=cols,
             show_plot=show_plot,
         )
-        return {
-            name: str(path.relative_to(report_path))
+        manifest = {
+            name: path.relative_to(report_path).as_posix()
             for name, path in assets.items()
         }
+        sensitivity = []
+        for result in (stage_results or {}).values():
+            payload = result.weight_sensitivity
+            if not payload or payload.get("status") != "evaluated":
+                continue
+            stage = payload["stage"]
+            analysis = payload["analysis"]
+            item = {
+                "stage": stage,
+                "winner": analysis["baseline"]["winner"],
+                "win_fraction": analysis["baseline_winner_fraction"],
+                "scored_points": analysis["scored_point_count"],
+            }
+            svg = payload.get("artifacts", {}).get("dashboard_svg")
+            if svg:
+                target = (
+                    report_path / "assets" / f"{stage}_Weight_Sensitivity.svg"
+                )
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(svg, target)
+                item["figure"] = target.relative_to(report_path).as_posix()
+            sensitivity.append(item)
+        if sensitivity:
+            manifest["weight_sensitivity"] = sensitivity
+        imputation = (stage_results or {}).get("missing_value_imputation")
+        mask_scan = getattr(imputation, "mask_sensitivity", None)
+        if mask_scan is not None:
+            rows = mask_scan["scenarios"]
+            scored = rows.loc[rows.status.eq("scored")]
+            winners = scored.selected_method.value_counts()
+            item = {
+                "runs": len(rows),
+                "scored": len(scored),
+                "winners": ", ".join(
+                    f"{name} ({count})" for name, count in winners.items()
+                ),
+            }
+            summary = mask_scan.get("summary")
+            recovery = mask_recovery_from_payload(mask_scan)
+            if svg := mask_scan.get("artifacts", {}).get("dashboard_svg"):
+                target = (
+                    report_path / "assets" / "Imputation_Mask_Sensitivity.svg"
+                )
+                target.parent.mkdir(parents=True, exist_ok=True)
+                cached = mask_scan.get("recovery")
+                if (
+                    recovery is not None
+                    and summary is not None
+                    and (
+                        cached is None
+                        or "mean_seed_nrmse" not in cached
+                        or "native_log2p1_rmse" in cached
+                    )
+                ):
+                    # Historical figures show partial or pooled RMSE.
+                    from matplotlib import pyplot as plt
+                    from ..plotting.imputation.mask_sensitivity import (
+                        plot_mask_sensitivity,
+                    )
+                    from ..plotting.theme import plot_style
+
+                    with plot_style(["DejaVu Sans"]):
+                        figure = plot_mask_sensitivity(mask_scan)
+                        try:
+                            figure.savefig(target)
+                        finally:
+                            plt.close(figure)
+                else:
+                    shutil.copyfile(svg, target)
+                item["figure"] = target.relative_to(report_path).as_posix()
+            if recovery is not None:
+                item["source_resolved"] = True
+                item["tables"] = [
+                    {
+                        "caption": title,
+                        "markdown": tabulate(
+                            frame,
+                            headers="keys",
+                            showindex=False,
+                            tablefmt="github",
+                            disable_numparse=True,
+                        ),
+                    }
+                    for title, frame in mask_recovery_tables(recovery)
+                ]
+            elif summary is not None and "figure" not in item:
+                item["tables"] = [
+                    {
+                        "caption": title,
+                        "markdown": tabulate(
+                            frame,
+                            headers="keys",
+                            showindex=False,
+                            tablefmt="github",
+                            disable_numparse=True,
+                        ),
+                    }
+                    for title, frame in mask_sensitivity_tables(summary)
+                ]
+            manifest["mask_sensitivity"] = item
+        # Drop only package-owned sensitivity figures left by a previous report.
+        figures = {item.get("figure") for item in sensitivity}
+        figures.add(manifest.get("mask_sensitivity", {}).get("figure"))
+        for name in (
+            "correction_Weight_Sensitivity.svg",
+            "imputation_Weight_Sensitivity.svg",
+            "normalization_Weight_Sensitivity.svg",
+            "Imputation_Mask_Sensitivity.svg",
+        ):
+            if f"assets/{name}" not in figures:
+                (report_path / "assets" / name).unlink(missing_ok=True)
+        return manifest
 
 
 # =============================================================================
@@ -281,6 +406,9 @@ class NarrativeStatsReporter:
                 f"Package templates directory is missing: {template_path}"
             )
         self.env = Environment(loader=FileSystemLoader(str(template_path)))
+        self.env.filters["normalization_display_name"] = (
+            NORMALIZATION_METHODS.display_name
+        )
 
     @classmethod
     def _validate_markdown_source(cls, markdown_path: Path) -> None:
@@ -737,11 +865,55 @@ class NarrativeStatsReporter:
         return f"\n\n{table_str}\n\n" if rows else ""
 
     @staticmethod
-    def _format_candidate_metric(value: Any) -> str:
+    def _candidate_number(value: Any) -> float | None:
+        if isinstance(value, bool):
+            return None
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return number if math.isfinite(number) else None
+
+    @classmethod
+    def _format_candidate_metric(cls, value: Any, digits: int = 4) -> str:
         """Format candidate scores without replacing missing values by zero."""
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            return f"{value:.3f}"
-        return "N/A" if value in (None, "") else str(value)
+        number = cls._candidate_number(value)
+        return f"{number:.{digits}f}" if number is not None else "N/A"
+
+    @classmethod
+    def _ranked_candidate_rows(cls, selection, score_key):
+        """Sort by the unrounded AUTO score, retaining audit order within
+        ties.
+        """
+        candidates = selection.get("candidate_results", [])
+        requested = str(selection.get("requested_method", ""))
+        if not selection.get("is_auto", requested.upper() == "AUTO"):
+            return []
+        if not isinstance(candidates, list):
+            return []
+        rows = []
+        for row in candidates:
+            if isinstance(row, dict):
+                score = None
+                if row.get("status", "ok") == "ok":
+                    score = cls._candidate_number(row.get(score_key))
+                rows.append((row, score))
+        return sorted(rows, key=lambda pair: (pair[1] is None, -(pair[1] or 0)))
+
+    @staticmethod
+    def _candidate_label(candidate, selection, methods):
+        method = methods.display_name(candidate.get("method", "N/A"))
+        selected_method = methods.display_name(selection.get("selected_method"))
+        qualifiers = []
+        if candidate.get("selected", method == selected_method):
+            qualifiers.append("selected")
+        benchmark_role = candidate.get("benchmark_role")
+        if benchmark_role in {"control", "reference"}:
+            qualifiers.append(benchmark_role)
+        status = candidate.get("status", "ok")
+        if status != "ok":
+            qualifiers.append(str(status).replace("_", " "))
+        return method + "".join(f" ({qualifier})" for qualifier in qualifiers)
 
     def _create_imputation_candidate_table(
         self, pipeline_metrics: Dict[str, Any]
@@ -749,43 +921,52 @@ class NarrativeStatsReporter:
         """Render the structured AUTO imputation candidate comparison."""
         stage = pipeline_metrics.get("missing_value_imputation", {})
         selection = stage.get("selection", {})
-        requested = str(selection.get("requested_method", ""))
-        is_auto = selection.get("is_auto", requested.upper() == "AUTO")
-        candidates = selection.get("candidate_results", [])
-        if not is_auto or not isinstance(candidates, list) or not candidates:
+        candidates = self._ranked_candidate_rows(selection, "auto_score")
+        if not candidates:
             return ""
 
-        selected = selection.get("selected_method")
         rows = []
-        for candidate in candidates:
-            if not isinstance(candidate, dict):
-                continue
-            method = candidate.get("method", "N/A")
-            label = str(method)
-            if candidate.get("selected") or method == selected:
-                label += " (selected)"
+        status_notes = []
+        for candidate, score in candidates:
+            method = IMPUTATION_METHODS.display_name(
+                candidate.get("method", "N/A")
+            )
+            label = self._candidate_label(
+                candidate, selection, IMPUTATION_METHODS
+            )
+            domain = candidate.get("numerical_domain") or {}
+            if candidate.get("reason"):
+                status_notes.append(f"- **{method}**. {candidate['reason']}")
+
+            def cell_count(name):
+                value = domain.get(name)
+                return str(value) if value is not None else "N/A"
+
+            nrmse = (
+                candidate.get("nrmse_total")
+                if candidate.get("status", "ok") == "ok"
+                else None
+            )
             rows.append(
                 [
                     label,
-                    candidate.get("implementation", "N/A"),
-                    self._format_candidate_metric(candidate.get("nrmse_low")),
-                    self._format_candidate_metric(candidate.get("nrmse_total")),
-                    self._format_candidate_metric(candidate.get("jsd_total")),
-                    self._format_candidate_metric(
-                        candidate.get("wasserstein_normalized")
-                    ),
-                    self._format_candidate_metric(candidate.get("auto_score")),
+                    self._format_candidate_metric(score),
+                    cell_count("target_count"),
+                    cell_count("native_count"),
+                    cell_count("fallback_count"),
+                    cell_count("unresolved_count"),
+                    self._format_candidate_metric(nrmse),
                 ]
             )
 
         headers = [
             "Candidate",
-            "Implementation",
-            "Low NRMSE",
-            "Total NRMSE",
-            "JSD",
-            "Norm. Wasserstein",
             "AUTO score",
+            "Held-out cells",
+            "Native fills",
+            "Fallback fills",
+            "Unresolved cells",
+            "Total NRMSE",
         ]
         table = tabulate(
             rows,
@@ -793,7 +974,8 @@ class NarrativeStatsReporter:
             tablefmt="github",
             disable_numparse=True,
         )
-        return f"\n\n{table}\n\n"
+        notes = "\n".join(status_notes)
+        return f"\n\n{table}\n\n{notes}\n\n"
 
     def _create_normalization_candidate_table(
         self, pipeline_metrics: Dict[str, Any]
@@ -801,26 +983,24 @@ class NarrativeStatsReporter:
         """Render the structured AUTO normalization candidate comparison."""
         stage = pipeline_metrics.get("normalization", {})
         selection = stage.get("selection", {})
-        requested = str(selection.get("requested_method", ""))
-        is_auto = selection.get("is_auto", requested.upper() == "AUTO")
-        candidates = selection.get("candidate_results", [])
-        if not is_auto or not isinstance(candidates, list) or not candidates:
+        candidates = self._ranked_candidate_rows(selection, "overall_score")
+        if not candidates:
             return ""
 
+        show_penalty = any(
+            "sample_structure_penalty" in candidate
+            for candidate, _ in candidates
+        )
         rows = []
-        for candidate in candidates:
-            if not isinstance(candidate, dict):
-                continue
-            method = str(candidate.get("method", "N/A")).replace("_", " ")
-            if candidate.get("selected"):
-                method += " (selected)"
+        for candidate, score in candidates:
+            method = self._candidate_label(
+                candidate, selection, NORMALIZATION_METHODS
+            )
             rows.append(
                 [
                     method,
+                    self._format_candidate_metric(score),
                     candidate.get("implementation", "N/A"),
-                    self._format_candidate_metric(
-                        candidate.get("overall_score")
-                    ),
                     self._format_candidate_metric(
                         candidate.get("rle_alignment_change_score")
                     ),
@@ -835,18 +1015,24 @@ class NarrativeStatsReporter:
                     ),
                 ]
             )
+            if show_penalty:
+                rows[-1].append(
+                    self._format_candidate_metric(
+                        candidate.get("sample_structure_penalty")
+                    )
+                )
 
-        if not rows:
-            return ""
         headers = [
             "Candidate",
+            "AUTO score",
             "Implementation",
-            "Overall",
-            "RLE",
-            "Variance",
-            "QC structure",
-            "Sample structure",
+            "QC RLE alignment change",
+            "QC variance stabilization",
+            "QC structure distance change",
+            "Sample structure preservation",
         ]
+        if show_penalty:
+            headers.append("Structure penalty in total score")
         table = tabulate(
             rows,
             headers=headers,
@@ -855,59 +1041,219 @@ class NarrativeStatsReporter:
         )
         return f"\n\n{table}\n\n"
 
-    def _create_correction_candidate_table(
-        self, pipeline_metrics: Dict[str, Any]
-    ) -> str:
-        """Render the structured AUTO correction candidate comparison."""
-        stage = pipeline_metrics.get("signal_correction", {})
-        selection = stage.get("selection", {})
-        requested = str(selection.get("requested_method", ""))
-        is_auto = selection.get("is_auto", requested.upper() == "AUTO")
-        candidates = selection.get("candidate_results", [])
-        if not is_auto or not isinstance(candidates, list) or not candidates:
-            return ""
-
-        rows = []
-        for candidate in candidates:
-            if not isinstance(candidate, dict):
-                continue
-            method = str(candidate.get("method", "N/A"))
-            if candidate.get("selected"):
-                method += " (selected)"
-            rows.append(
-                [
-                    method,
-                    candidate.get("implementation", "N/A"),
-                    self._format_candidate_metric(candidate.get("auto_score")),
-                    self._format_candidate_metric(candidate.get("eval_rsd")),
-                    self._format_candidate_metric(
-                        candidate.get("technical_precision_score")
-                    ),
-                    self._format_candidate_metric(
-                        candidate.get("d_ratio_preservation_score")
-                    ),
-                    self._format_candidate_metric(
-                        candidate.get("sample_structure_score")
-                    ),
-                ]
+    @staticmethod
+    def _correction_profile(selection: Mapping[str, Any]) -> dict[str, Any]:
+        """Read the saved AUTO profile, including pre-gain reports and Full
+        fallback.
+        """
+        card = selection.get("scorecard") or {}
+        rows = [
+            r
+            for r in selection.get("candidate_results") or []
+            if isinstance(r, dict)
+        ]
+        mode = selection.get("selection_mode") or card.get("profile")
+        keys = card.get("components") or []
+        full_only = mode == "full_fallback" or (
+            not mode
+            and (
+                set(keys) == set(CORRECTION_FULL_WEIGHTS)
+                or (
+                    bool(rows)
+                    and all(
+                        r.get("selection_mode") == "full_fallback" for r in rows
+                    )
+                )
             )
+        )
+        if not keys:
+            # New audits still carry the two underlying Full diagnostics.
+            # Their presence alone must never override a combined QC score.
+            fields = {
+                key
+                for row in rows
+                for key in (*row, *(row.get("score_components") or {}))
+            }
+            legacy = fields.intersection(
+                {
+                    "technical_precision",
+                    "d_ratio",
+                    "technical_precision_score",
+                    "d_ratio_preservation_score",
+                }
+            ) and not fields.intersection(
+                {
+                    "qc_performance",
+                    "heldout_qc_gain",
+                    "qc_performance_score",
+                    "heldout_qc_gain_score",
+                }
+            )
+            if legacy:
+                keys = [
+                    "technical_precision",
+                    "d_ratio",
+                    "oof_consistency",
+                    "sample_structure",
+                ]
+            else:
+                keys = list(
+                    CORRECTION_FULL_WEIGHTS
+                    if full_only
+                    else CORRECTION_COMPLETE_WEIGHTS
+                )
+        if full_only:
+            keys = [
+                key
+                for key in keys
+                if key not in {"heldout_qc_gain", "oof_consistency"}
+            ]
 
-        if not rows:
+        ratios = (card.get("weight_provenance") or {}).get(
+            "raw_ratios"
+        ) or card.get("default_weights")
+        if not ratios:
+            ratios = next(
+                (
+                    row["score_weights"]
+                    for row in rows
+                    if row.get("score_weights")
+                ),
+                {},
+            )
+        weights = (
+            effective_score_weights(
+                ratios, supported_components=card.get("supported_components")
+            )
+            if ratios
+            else {}
+        )
+        if weights and set(weights).issubset(keys):
+            keys = [key for key in keys if key in weights]
+            percentages = [f"{100 * weights[key]:.4g}%" for key in keys]
+        else:
+            percentages = []
+        return {
+            "components": keys,
+            "full_only": full_only,
+            "percentages": percentages,
+        }
+
+    def _create_correction_candidate_table(
+        self,
+        pipeline_metrics: Dict[str, Any],
+        *,
+        profile=None,
+    ) -> str:
+        """Show the unweighted components used by this run's AUTO comparison."""
+        selection = pipeline_metrics.get("signal_correction", {}).get(
+            "selection", {}
+        )
+        if not selection.get(
+            "is_auto",
+            str(selection.get("requested_method", "")).upper() == "AUTO",
+        ):
             return ""
+        profile = profile or self._correction_profile(selection)
+        keys = profile["components"]
+        card = selection.get("scorecard") or {}
+        frozen = {
+            row["method"]: row["components"]
+            for row in card.get("candidates", [])
+        }
+        if (
+            not selection.get("candidate_results")
+            and frozen
+            and card.get("schema_version") == 1
+        ):
+            # A standalone scorecard can be replayed without fitting any model.
+            replay = reweight_scorecard(card)
+            selection = {
+                **selection,
+                "candidate_results": [
+                    {
+                        "method": row["method"],
+                        "auto_score": row["score"],
+                        "status": "ok" if row["eligible"] else "ineligible",
+                        "reason": row.get("ineligibility_reason"),
+                        "selected": row["selected"],
+                    }
+                    for row in replay["candidates"]
+                ],
+            }
+        candidates = self._ranked_candidate_rows(selection, "auto_score")
+        if (
+            not candidates
+            and not selection.get("failed_candidates")
+            and not selection.get("skipped_candidates")
+        ):
+            return ""
+        evaluated_methods = {row.get("method") for row, _ in candidates}
+        candidates.extend(
+            ({**row, "status": "failed"}, None)
+            for row in selection.get("failed_candidates") or []
+            if isinstance(row, dict)
+            and row.get("method") not in evaluated_methods
+        )
+        reported_methods = {row.get("method") for row, _ in candidates}
+        candidates.extend(
+            ({**row, "status": "skipped"}, None)
+            for row in selection.get("skipped_candidates") or []
+            if isinstance(row, dict)
+            and row.get("method") not in reported_methods
+        )
+        rows = []
+        for candidate, score in candidates:
+            method = self._candidate_label(
+                candidate, selection, CORRECTION_METHODS
+            )
+            components = candidate.get("score_components") or {}
+            values = frozen.get(candidate.get("method"), {})
+            row = [method, self._format_candidate_metric(score)]
+            for key in keys:
+                value = (components.get(key) or {}).get("score")
+                if value is None:
+                    field = (
+                        "d_ratio_preservation_score"
+                        if key == "d_ratio"
+                        else f"{key}_score"
+                    )
+                    value = candidate.get(field, values.get(key))
+                row.append(self._format_candidate_metric(value))
+            status = candidate.get("status", "evaluated")
+            if status == "skipped":
+                required = candidate.get("minimum_qc_required")
+                observed = candidate.get("minimum_batch_qc_count")
+                detail = candidate.get("reason", "Insufficient QC support")
+                if required is not None and observed is not None:
+                    detail = (
+                        f"Requires {required} QC per Batch, minimum observed "
+                        f"{observed}. "
+                        f"{detail}"
+                    )
+            elif status == "failed":
+                detail = candidate.get("error", "Fit failed")
+            elif status == "ineligible" or not candidate.get(
+                "eligible_for_auto",
+                candidate.get("validation", {}).get("eligible_for_auto", True),
+            ):
+                detail = "Ineligible. " + str(
+                    candidate.get("reason")
+                    or candidate.get("validation", {}).get("reason")
+                    or "Insufficient valid model evidence"
+                )
+            else:
+                detail = "Evaluated"
+            row.append(detail)
+            rows.append(row)
         headers = [
             "Candidate",
-            "Implementation",
             "AUTO score",
-            "Eval. QC RSD",
-            "Technical precision",
-            "D-ratio preservation",
-            "Sample-structure preservation",
+            *(score_component_label(key) for key in keys),
+            "Status / QC support",
         ]
         table = tabulate(
-            rows,
-            headers=headers,
-            tablefmt="github",
-            disable_numparse=True,
+            rows, headers=headers, tablefmt="github", disable_numparse=True
         )
         return f"\n\n{table}\n\n"
 
@@ -1011,16 +1357,19 @@ class NarrativeStatsReporter:
                 ),
                 {},
             )
-            nrmse = selected_row.get("nrmse_low", "N/A")
-            stats["missing_value_imputation"]["best_nrmse_low"] = nrmse
+            nrmse = selected_row.get("nrmse_total", "N/A")
+            stats["missing_value_imputation"]["best_nrmse_total"] = nrmse
 
+        stats["correction_profile"] = self._correction_profile(
+            pipeline_metrics.get("signal_correction", {}).get("selection", {})
+        )
         stats["summary_tables"] = {
             "rsd": self._create_rsd_summary_table(qa_metrics),
             "pca": self._create_pca_summary_table(qa_metrics),
             "correlation": self._create_corr_summary_table(qa_metrics),
             "outliers": self._create_outlier_summary_table(qa_metrics),
             "correction_candidates": self._create_correction_candidate_table(
-                pipeline_metrics
+                pipeline_metrics, profile=stats["correction_profile"]
             ),
             "imputation_candidates": self._create_imputation_candidate_table(
                 pipeline_metrics
@@ -1075,6 +1424,7 @@ class NarrativeStatsReporter:
             loader=self.env.loader,
             undefined=jinja2.StrictUndefined,  # Enforce strict evaluation
         )
+        strict_env.filters.update(self.env.filters)
 
         try:
             debug_template = strict_env.get_template(template_name)
@@ -1107,14 +1457,7 @@ class NarrativeStatsReporter:
 
     def _is_weasyprint_operational(self) -> bool:
         """Performs a hard check to verify if WeasyPrint C-libraries exist."""
-        if sys.platform == "win32":
-            gtk_bin = os.path.join(sys.prefix, "Library", "bin")
-            if os.path.exists(gtk_bin) and (
-                gtk_bin not in os.environ.get("PATH", "")
-            ):
-                os.environ["PATH"] = (
-                    f"{gtk_bin}{os.pathsep}{os.environ.get('PATH', '')}"
-                )
+        self._ensure_conda_library_bin_on_path()
 
         try:
             result = subprocess.run(
@@ -1132,6 +1475,35 @@ class NarrativeStatsReporter:
             return result.returncode == 0
         except (OSError, subprocess.TimeoutExpired):
             return False
+
+    @staticmethod
+    def _ensure_conda_library_bin_on_path() -> None:
+        """Expose Conda's Windows executables to the current Python process.
+
+        Jupyter kernels launched by VS Code can inherit only the environment
+        root. Conda typically installs Pandoc and native libraries under
+        ``Library/bin`` and Python entry points such as WeasyPrint in
+        ``Scripts``. Prefer executables from the running kernel's environment.
+        """
+        if sys.platform != "win32":
+            return
+        library_bin = Path(sys.prefix) / "Library" / "bin"
+        if not library_bin.is_dir():
+            return
+        dirs = [
+            str(path)
+            for path in (library_bin, Path(sys.prefix) / "Scripts")
+            if path.is_dir()
+        ]
+        preferred = {os.path.normcase(os.path.normpath(path)) for path in dirs}
+        entries = os.environ.get("PATH", "").split(os.pathsep)
+        rest = [
+            path
+            for path in entries
+            if path
+            and os.path.normcase(os.path.normpath(path)) not in preferred
+        ]
+        os.environ["PATH"] = os.pathsep.join([*dirs, *rest])
 
     def _is_xelatex_available(self) -> bool:
         """Perform a bounded operational check of the actual PDF engine.
@@ -1260,13 +1632,22 @@ class NarrativeStatsReporter:
             return False
 
         # --- Phase 0: Pandoc Environment Check ---
+        # Perform the Conda path bootstrap before pypandoc probes PATH. The
+        # WeasyPrint probe also uses this helper, but it runs later in the
+        # export fallback sequence.
+        self._ensure_conda_library_bin_on_path()
         try:
             import pypandoc
 
             try:
                 pypandoc.get_pandoc_version()
-            except OSError:
-                logger.error("Pandoc is unavailable; install it explicitly.")
+            except OSError as error:
+                logger.error(
+                    "Pandoc could not be located or executed. Check PATH "
+                    "and PYPANDOC_PANDOC, or install Pandoc explicitly. "
+                    "Details: {}",
+                    error,
+                )
                 return False
         except ImportError:
             logger.error("Missing dependency: install pypandoc and Pandoc.")

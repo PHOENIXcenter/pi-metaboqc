@@ -102,6 +102,28 @@ def _lts_selection(transformed: np.ndarray, quantile: float) -> np.ndarray:
     return selected
 
 
+def prepare_vsn_input(df: pd.DataFrame) -> pd.DataFrame:
+    """Select observed rows and validate the common single-stratum VSN
+    domain.
+    """
+    values = df.to_numpy(dtype=np.float64)
+    if values.shape[1] < 2:
+        raise ValueError("VSN requires at least two sample columns.")
+    if np.isinf(values).any():
+        raise ValueError("VSN input must not contain infinite values.")
+    observed_rows = np.isfinite(values).any(axis=1)
+    domain = df if observed_rows.all() else df.iloc[observed_rows]
+    if (np.isfinite(values).sum(axis=0) < 3).any():
+        raise ValueError("VSN requires at least three observations per sample.")
+    if (np.nanstd(values, axis=0) == 0).any():
+        raise ValueError("VSN cannot fit a sample with constant intensities.")
+    if len(domain) < 42:
+        raise ValueError(
+            "VSN requires at least 42 observed feature rows per stratum."
+        )
+    return domain
+
+
 def fit_vsn(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Fit affine VSN to raw intensities and return generalized log2 values.
 
@@ -109,21 +131,11 @@ def fit_vsn(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, Any]]:
     intensity-stratified low-residual features. No feature subsampling or
     additional data-dependent shift is applied. The output offset is
     log2(2 * geometric_mean(sample_slopes)), matching vsn's log2 convention.
-    Unlike R's default 42-row guard, the native API permits smaller inputs
-    with at least three varying observations per sample; small fits remain
-    statistically underpowered and their convergence metadata is retained.
+    Both providers apply the original single-stratum 42-row guard to
+    informative feature rows and require variation within every sample.
     """
-    values = df.to_numpy(dtype=np.float64, copy=True)
-    if values.shape[1] < 2:
-        raise ValueError("VSN requires at least two sample columns.")
-    if np.isinf(values).any():
-        raise ValueError("VSN input must not contain infinite values.")
-    observed_rows = np.isfinite(values).any(axis=1)
-    fitting = values[observed_rows]
-    if fitting.shape[0] < 3 or (np.isfinite(fitting).sum(axis=0) < 3).any():
-        raise ValueError("VSN requires at least three observations per sample.")
-    if (np.nanstd(fitting, axis=0) == 0).any():
-        raise ValueError("VSN cannot fit a sample with constant intensities.")
+    fitting = prepare_vsn_input(df).to_numpy(dtype=np.float64)
+    values = df.to_numpy(dtype=np.float64)
 
     columns = values.shape[1]
     parameters = np.r_[np.zeros(columns), np.ones(columns)]

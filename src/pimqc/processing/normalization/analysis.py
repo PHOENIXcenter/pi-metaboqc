@@ -7,6 +7,8 @@ matrix and its traceable candidate metrics for downstream reporting.
 """
 
 import os
+import time
+import warnings
 from typing import Any, Dict, Optional
 
 import numpy as np
@@ -18,16 +20,24 @@ from scipy.spatial.distance import pdist
 
 from ...config import resolve_stage_config
 from ...constants import DEFAULT_RANDOM_SEED
+from ...config.schema import NORMALIZATION_WEIGHTS
 from ...core import DatasetProcessor, MetaboDataset
 from ...runtime import joblib_execution_context, log_execution_time
 from ...statistics import metrics as su
 from ...statistics import sample_structure as structure_stats
 from ...statistics import selection as selection_utils
+from ...statistics.weights import (
+    resolve_score_weights,
+    score_weight_provenance,
+    weighted_component_scores,
+)
+from ...statistics.sensitivity import build_scorecard
 from ..stage import StageResult
+from ..fit import FullFitResult
 from ..numeric_domain import inspect_numeric_domain
 from .methods import NORMALIZATION_METHODS
 from .runner import NormalizationStageRunner
-from .vsn import fit_vsn
+from .vsn import fit_vsn, prepare_vsn_input
 
 
 # =============================================================================
@@ -37,7 +47,15 @@ class DataNormalizer(DatasetProcessor):
     """Normalization engine for global sample-wise preprocessing."""
 
     _RUNTIME_CONFIG_KEYS = frozenset(
-        {"norm_method", "global_seed", "n_jobs", "implementation"}
+        {
+            "norm_method",
+            "auto_methods",
+            "global_seed",
+            "n_jobs",
+            "implementation",
+            "score_weights",
+            "qc_pool_column",
+        }
     )
     _AUTO_CANDIDATES = (
         "ROBUST_LOG_ONLY",
@@ -57,20 +75,26 @@ class DataNormalizer(DatasetProcessor):
         "QUANTILE": True,
         "VSN": False,
     }
-    _AUTO_SCORE_COMPONENT_WEIGHTS = {
-        "rle_alignment_change_score": 0.30,
-        "variance_stabilization_score": 0.20,
-        "qc_structure_change_score": 0.20,
-        "sample_structure_score": 0.30,
-    }
+    _AUTO_SCORE_COMPONENT_WEIGHTS = dict(NORMALIZATION_WEIGHTS)
     _AUTO_CENTERED_CHANGE_COMPONENTS = {
         "rle_alignment_change_score",
         "variance_stabilization_score",
         "qc_structure_change_score",
     }
     _AUTO_STRUCTURE_SCORE_COL = "sample_structure_score"
-    _SAMPLE_SCALE_LOG_RATIO_TOL = 0.25
-    _SAMPLE_SCALE_REL_DELTA_TOL = 0.25
+    _QC_DIAGNOSTIC_METRICS = (
+        "rle_center_offset",
+        "rle_spread",
+        "qc_reference_rle_center_offset",
+        "qc_reference_rle_spread",
+        "heldout_qc_rle_center_offset",
+        "heldout_qc_rle_spread",
+        "qc_dispersion_median",
+        "mean_variance_abs_rho",
+        "mean_variance_abs_slope",
+        "qc_structure_distance",
+        "qc_pairwise_distance",
+    )
     _AUTO_BASELINE_METHOD = "ROBUST_LOG_ONLY"
     _AUTO_CONSERVATIVE_ORDER = {
         "ROBUST_LOG_ONLY": 0,
@@ -90,6 +114,10 @@ class DataNormalizer(DatasetProcessor):
         global_seed: Optional[int] = None,
         n_jobs: Optional[int] = None,
         implementation: Optional[str] = None,
+        score_weights: Optional[Dict[str, float]] = None,
+        *,
+        auto_methods: Optional[list[str]] = None,
+        qc_pool_column: Optional[str] = None,
     ) -> None:
         """Initialize the data normalization engine.
 
@@ -97,6 +125,10 @@ class DataNormalizer(DatasetProcessor):
             data: Explicit dataset to normalize.
             pipeline_params: Global configuration dictionary from TOML.
             norm_method: Normalization method (e.g., 'Auto', 'VSN', 'Quantile').
+            auto_methods: Ordered AUTO selection pool, using defaults if
+                omitted.
+            qc_pool_column: Sample metadata column identifying QC reference
+                materials.
             implementation: 'python' (default) or original R VSN via 'r'.
         """
         super().__init__(data)
@@ -106,7 +138,9 @@ class DataNormalizer(DatasetProcessor):
             "DataNormalizer",
             {
                 "norm_method": "Auto",
+                "auto_methods": None,
                 "implementation": "python",
+                "score_weights": None,
                 "global_seed": self.config.get(
                     "global_seed", DEFAULT_RANDOM_SEED
                 ),
@@ -114,12 +148,21 @@ class DataNormalizer(DatasetProcessor):
             },
             {
                 "norm_method": norm_method,
+                "auto_methods": auto_methods,
+                "qc_pool_column": qc_pool_column,
                 "implementation": implementation,
+                "score_weights": score_weights,
                 "global_seed": global_seed,
                 "n_jobs": n_jobs,
             },
         )
         self.config.update(norm_configs)
+        if self.config.get("qc_pool_column") is None:
+            self.config["qc_pool_column"] = (pipeline_params or {}).get(
+                "MissingValueImputer", {}
+            ).get("completion_qc_pool_column") or self.dataset.settings().get(
+                "completion_qc_pool_column"
+            )
 
     # =========================================================================
     # Lightweight Auto-normalization Metrics
@@ -146,9 +189,12 @@ class DataNormalizer(DatasetProcessor):
         if len(qc_cols) < 2:
             return metrics
 
-        qc_log = log_df[qc_cols].astype(float)
-        global_feature_median = log_df.median(axis=1)
-        qc_rle = qc_log.sub(global_feature_median, axis=0)
+        qc_rle = log_df[qc_cols].sub(log_df.median(axis=1), axis=0)
+        return cls._rle_summary(qc_rle)
+
+    @staticmethod
+    def _rle_summary(qc_rle: pd.DataFrame) -> dict[str, float]:
+        metrics = {"rle_center_offset": np.nan, "rle_spread": np.nan}
         qc_rle = qc_rle.replace([np.inf, -np.inf], np.nan)
 
         qc_rle_medians = qc_rle.median(axis=0).replace(
@@ -168,6 +214,54 @@ class DataNormalizer(DatasetProcessor):
             metrics["rle_spread"] = su.finite_or_nan(qc_rle_iqrs.median())
         return metrics
 
+    def _qc_pools(self, qc_cols):
+        """Use recorded QC materials and retain acquisition order inside each
+        batch.
+        """
+        if not len(qc_cols):
+            return []
+        schema = self.dataset.schema
+        metadata = self.dataset.sample_metadata.loc[
+            qc_cols.get_level_values(schema.sample_id)
+        ].copy()
+        metadata.index = pd.RangeIndex(len(qc_cols))
+        metadata = metadata.sort_values(
+            [schema.batch, schema.injection_order], kind="stable"
+        )
+        name = self.config.get("qc_pool_column")
+        if name is None:
+            return [qc_cols.take(metadata.index)]
+        if name not in metadata or metadata[name].isna().any():
+            raise ValueError(
+                f"Every QC requires a value in qc_pool_column={name!r}."
+            )
+        return [
+            qc_cols.take(part.index)
+            for _, part in metadata.groupby(name, sort=False, observed=True)
+        ]
+
+    @staticmethod
+    def _heldout_qc_residuals(log_df, pools):
+        """Compare each QC only to same-material QCs in the other
+        acquisition-order folds.
+        """
+        parts = []
+        for pool in pools:
+            n_folds = min(len(pool), 5)
+            if n_folds < 2:
+                continue
+            fold_id = np.arange(len(pool)) % n_folds
+            for fold in range(n_folds):
+                reference = log_df.loc[:, pool[fold_id != fold]].median(axis=1)
+                parts.append(
+                    log_df.loc[:, pool[fold_id == fold]].sub(reference, axis=0)
+                )
+        return (
+            pd.concat(parts, axis=1)
+            if parts
+            else pd.DataFrame(index=log_df.index)
+        )
+
     @classmethod
     def _calc_qc_structure_values(
         cls,
@@ -175,6 +269,8 @@ class DataNormalizer(DatasetProcessor):
         qc_cols: pd.Index,
         max_features: Optional[int] = 5000,
         seed: int = DEFAULT_RANDOM_SEED,
+        reference_frame: Optional[pd.DataFrame] = None,
+        pools=None,
     ) -> dict[str, Any]:
         """
         Calculate multivariate QC compactness around the pooled-QC centroid.
@@ -190,8 +286,18 @@ class DataNormalizer(DatasetProcessor):
             return metrics
 
         data_df = log_df.replace([np.inf, -np.inf], np.nan).astype(float)
-        finite_rows = np.isfinite(data_df.to_numpy()).any(axis=1)
-        data_df = data_df.loc[finite_rows]
+        reference = data_df if reference_frame is None else reference_frame
+        center = reference.median(axis=1)
+        scale = 1.4826 * reference.sub(center, axis=0).abs().median(axis=1)
+        panel = (
+            reference.notna().sum(axis=1).ge(3)
+            & np.isfinite(scale)
+            & scale.gt(0)
+        )
+        # Select the panel on the input. Every scored distance uses the same
+        # features.
+        panel &= reference.loc[:, qc_cols].notna().all(axis=1)
+        data_df = data_df.loc[panel]
         if data_df.empty:
             return metrics
 
@@ -202,25 +308,27 @@ class DataNormalizer(DatasetProcessor):
             )
             data_df = data_df.loc[keep_idx]
 
-        z_df = su.robust_feature_zscore(data_df)
-        qc_z = z_df[qc_cols.intersection(z_df.columns)]
-        if qc_z.shape[1] < 3 or qc_z.shape[0] < 2:
+        qc_z = (
+            data_df[qc_cols]
+            .sub(center.reindex(data_df.index), axis=0)
+            .div(scale.reindex(data_df.index), axis=0)
+        )
+        if qc_z.shape[0] < 2 or not np.isfinite(qc_z.to_numpy()).all():
             return metrics
 
-        qc_centroid = qc_z.median(axis=1, skipna=True)
-        qc_residual = qc_z.sub(qc_centroid, axis=0).to_numpy(
-            dtype=float, copy=True
-        )
-        qc_residual[~np.isfinite(qc_residual)] = np.nan
-        scale = np.sqrt(float(qc_z.shape[0]))
-        centroid_distance = np.sqrt(np.nanmean(np.square(qc_residual), axis=0))
-        centroid_distance = centroid_distance / max(scale, np.finfo(float).eps)
-        distance_series = pd.Series(
-            centroid_distance,
-            index=qc_z.columns,
-            dtype=float,
-        ).replace([np.inf, -np.inf], np.nan)
-        distance_series = distance_series.dropna()
+        centers, pairs = [], []
+        for pool in [qc_cols] if pools is None else pools:
+            if len(pool) < 3:
+                continue
+            block = qc_z[pool]
+            residual = block.sub(block.median(axis=1), axis=0)
+            centers.append(np.sqrt(residual.pow(2).mean(axis=0)))
+            pairs.append(
+                pdist(block.T, metric="euclidean") / np.sqrt(len(block))
+            )
+        if not centers:
+            return metrics
+        distance_series = pd.concat(centers)
 
         if not distance_series.empty:
             metrics["qc_centroid_distance"] = distance_series
@@ -229,9 +337,7 @@ class DataNormalizer(DatasetProcessor):
             )
             metrics["qc_centroid_distance_iqr"] = su.series_iqr(distance_series)
 
-        pairwise_dist = pdist(qc_z.T.to_numpy(dtype=float), metric="euclidean")
-        pairwise_dist = pairwise_dist / max(scale, np.finfo(float).eps)
-        pairwise_dist = pairwise_dist[np.isfinite(pairwise_dist)]
+        pairwise_dist = np.concatenate(pairs)
         if pairwise_dist.size > 0:
             metrics["qc_pairwise_distance"] = pd.Series(
                 pairwise_dist,
@@ -324,6 +430,7 @@ class DataNormalizer(DatasetProcessor):
         cls,
         log_df: pd.DataFrame,
         qc_cols: pd.Index,
+        pools=None,
     ) -> dict[str, Any]:
         """
         Calculate QC mean-dispersion dependence for variance stabilization.
@@ -336,14 +443,19 @@ class DataNormalizer(DatasetProcessor):
             "mean_variance_abs_slope": float("nan"),
         }
 
-        stats_df = cls._calc_qc_mean_dispersion_table(
-            log_df=log_df, qc_cols=qc_cols
-        )
+        feature_stats = [
+            cls._calc_qc_mean_dispersion_table(log_df, pool)
+            for pool in ([qc_cols] if pools is None else pools)
+            if len(pool) >= 3
+        ]
+        stats_df = pd.concat(feature_stats) if feature_stats else pd.DataFrame()
         if stats_df.shape[0] < 3:
             return metrics
 
         metrics["feature_stats"] = stats_df
-        metrics["trend"] = cls._calc_qc_variance_trend(stats_df)
+        metrics["trend"] = cls._calc_qc_variance_trend(
+            stats_df.reset_index(drop=True)
+        )
         metrics["qc_dispersion_median"] = su.finite_or_nan(
             stats_df["qc_dispersion"].median()
         )
@@ -389,8 +501,6 @@ class DataNormalizer(DatasetProcessor):
             transformed_obj=norm_obj,
             max_features=max_features,
             seed=int(self.config.get("global_seed", DEFAULT_RANDOM_SEED)),
-            scale_log_ratio_tol=self._SAMPLE_SCALE_LOG_RATIO_TOL,
-            scale_rel_delta_tol=self._SAMPLE_SCALE_REL_DELTA_TOL,
         )
 
     @staticmethod
@@ -477,9 +587,26 @@ class DataNormalizer(DatasetProcessor):
             .intersection(log_raw.columns)
             .intersection(log_norm.columns)
         )
+        pools = self._qc_pools(qc_cols)
+        usable_pools = [pool for pool in pools if len(pool) >= 2]
+        metrics["rle_reference_qc_count"] = sum(
+            len(pool) for pool in usable_pools
+        )
+        metrics["rle_reference_folds"] = max(
+            (min(len(pool), 5) for pool in usable_pools), default=0
+        )
+        metrics["qc_reference_pool_count"] = len(pools)
         if len(qc_cols) >= 2:
             rle_before = self._calc_qc_rle_values(log_raw, qc_cols)
             rle_after = self._calc_qc_rle_values(log_norm, qc_cols)
+            # Save both descriptive references alongside the held-out QC scoring
+            # reference.
+            for phase, frame in (("before", log_raw), ("after", log_norm)):
+                within_qc = self._calc_qc_rle_values(
+                    frame.loc[:, qc_cols], qc_cols
+                )
+                for name, value in within_qc.items():
+                    metrics[f"qc_reference_{name}_{phase}"] = value
             metrics["rle_center_offset_before"] = rle_before[
                 "rle_center_offset"
             ]
@@ -487,6 +614,13 @@ class DataNormalizer(DatasetProcessor):
             metrics["rle_spread_before"] = rle_before["rle_spread"]
             metrics["rle_spread_after"] = rle_after["rle_spread"]
 
+            heldout = {}
+            for phase, frame in (("before", log_raw), ("after", log_norm)):
+                residuals = self._heldout_qc_residuals(frame, usable_pools)
+                heldout[phase] = self._rle_summary(residuals)
+                for name, value in heldout[phase].items():
+                    metrics[f"heldout_qc_{name}_{phase}"] = value
+            rle_before, rle_after = heldout["before"], heldout["after"]
             metrics["rle_alignment_change_score"] = (
                 self._supported_change_score(
                     [
@@ -519,10 +653,12 @@ class DataNormalizer(DatasetProcessor):
             var_before = self._calc_qc_variance_stabilization_values(
                 qc_log_raw,
                 qc_cols=qc_cols,
+                pools=pools,
             )
             var_after = self._calc_qc_variance_stabilization_values(
                 qc_log_norm,
                 qc_cols=qc_cols,
+                pools=pools,
             )
             metrics["qc_dispersion_median_before"] = var_before[
                 "qc_dispersion_median"
@@ -552,16 +688,7 @@ class DataNormalizer(DatasetProcessor):
                                 min_abs_change=0.01,
                                 min_rel_change=0.02,
                             ),
-                            4.0,
-                        ),
-                        (
-                            su.practical_signed_change_lower_better(
-                                var_before["mean_variance_abs_slope"],
-                                var_after["mean_variance_abs_slope"],
-                                min_abs_change=0.005,
-                                min_rel_change=0.02,
-                            ),
-                            4.0,
+                            1.0,
                         ),
                         (
                             su.practical_signed_change_lower_better(
@@ -570,12 +697,11 @@ class DataNormalizer(DatasetProcessor):
                                 min_abs_change=0.001,
                                 min_rel_change=0.02,
                             ),
-                            2.0,
+                            3.0,
                         ),
                     ],
                     reference_values=[
                         var_before["mean_variance_abs_rho"],
-                        var_before["mean_variance_abs_slope"],
                         var_before["qc_dispersion_median"],
                     ],
                 )
@@ -587,12 +713,16 @@ class DataNormalizer(DatasetProcessor):
                 qc_cols=qc_cols,
                 max_features=5000,
                 seed=int(self.config.get("global_seed", DEFAULT_RANDOM_SEED)),
+                reference_frame=log_raw,
+                pools=pools,
             )
             qc_structure_after = self._calc_qc_structure_values(
                 log_norm,
                 qc_cols=qc_cols,
                 max_features=5000,
                 seed=int(self.config.get("global_seed", DEFAULT_RANDOM_SEED)),
+                reference_frame=log_raw,
+                pools=pools,
             )
             metrics["qc_structure_distance_before"] = qc_structure_before[
                 "qc_centroid_distance_median"
@@ -637,15 +767,14 @@ class DataNormalizer(DatasetProcessor):
         sample_structure_preservation = su.finite_or_nan(
             metrics["sample_structure_composite_preservation"]
         )
-        if np.isfinite(sample_structure_preservation):
-            metrics[self._AUTO_STRUCTURE_SCORE_COL] = float(
-                0.5 * np.clip(sample_structure_preservation, 0.0, 1.0)
-            )
+        metrics[self._AUTO_STRUCTURE_SCORE_COL] = sample_structure_preservation
         return metrics
 
     @classmethod
     def _score_normalization_candidates(
-        cls, records: list[dict[str, object]]
+        cls,
+        records: list[dict[str, object]],
+        score_weights: Optional[Dict[str, float]] = None,
     ) -> pd.DataFrame:
         """Score candidates using weighted Auto-normalization components."""
         score_df = pd.DataFrame(records)
@@ -658,19 +787,28 @@ class DataNormalizer(DatasetProcessor):
 
         ok_mask = score_df["status"].eq("ok")
 
-        overall_weighted_sum = pd.Series(0.0, index=score_df.index)
         overall_weight_sum = pd.Series(0.0, index=score_df.index)
+        has_supported_metric = pd.Series(False, index=score_df.index)
+        supported = {}
         planned_weight = 0.0
         baseline_mask = ok_mask & score_df["method"].eq(
             cls._AUTO_BASELINE_METHOD
         )
 
+        resolved_weights = resolve_score_weights(
+            score_weights,
+            tuple(cls._AUTO_SCORE_COMPONENT_WEIGHTS),
+            defaults=cls._AUTO_SCORE_COMPONENT_WEIGHTS,
+        )
         for (
             score_col,
             score_weight,
-        ) in cls._AUTO_SCORE_COMPONENT_WEIGHTS.items():
+        ) in resolved_weights.items():
             score_values = pd.to_numeric(
-                score_df.get(score_col), errors="coerce"
+                score_df.get(
+                    score_col, pd.Series(np.nan, index=score_df.index)
+                ),
+                errors="coerce",
             )
             valid_score_mask = ok_mask & np.isfinite(score_values)
             # The input/log-only baseline defines applicable diagnostics.
@@ -680,95 +818,65 @@ class DataNormalizer(DatasetProcessor):
                 if baseline_mask.any()
                 else bool(valid_score_mask.any())
             )
+            supported[score_col] = applicable
             if not applicable:
                 continue
             planned_weight += score_weight
 
             if score_col in cls._AUTO_CENTERED_CHANGE_COMPONENTS:
-                baseline_mask = ok_mask & score_df["method"].eq(
-                    cls._AUTO_BASELINE_METHOD
-                )
                 baseline_values = score_values.loc[baseline_mask].dropna()
                 baseline_value = (
                     float(baseline_values.iloc[0])
                     if not baseline_values.empty
                     else 0.0
                 )
-
-                raw_change = score_values - baseline_value
-                centered_scores = pd.Series(
-                    np.nan, index=score_df.index, dtype=float
+                relative_change = (score_values - baseline_value).clip(
+                    -1.0, 1.0
                 )
-
-                valid_changes = raw_change.loc[valid_score_mask]
-                positive_max = (
-                    float(valid_changes[valid_changes > 0].max())
-                    if (valid_changes > 0).any()
-                    else 0.0
-                )
-                negative_max = (
-                    float(abs(valid_changes[valid_changes < 0].min()))
-                    if (valid_changes < 0).any()
-                    else 0.0
-                )
-
-                centered_scores.loc[valid_score_mask] = 0.5
-
-                positive_mask = valid_score_mask & (raw_change > 0)
-                if positive_max > np.finfo(float).eps:
-                    centered_scores.loc[positive_mask] = (
-                        0.5 + 0.5 * raw_change.loc[positive_mask] / positive_max
-                    )
-
-                negative_mask = valid_score_mask & (raw_change < 0)
-                if negative_max > np.finfo(float).eps:
-                    centered_scores.loc[negative_mask] = (
-                        0.5
-                        - 0.5
-                        * raw_change.loc[negative_mask].abs()
-                        / negative_max
-                    )
-
-                clipped_scores = centered_scores.clip(lower=0.0, upper=1.0)
+                clipped_scores = 0.5 + 0.5 * relative_change
             else:
-                clipped_scores = score_values.clip(lower=0.0, upper=1.0)
-                if score_col == cls._AUTO_STRUCTURE_SCORE_COL:
-                    clipped_scores = score_values.clip(lower=0.0, upper=0.5)
-                    baseline_mask = ok_mask & score_df["method"].eq(
-                        cls._AUTO_BASELINE_METHOD
-                    )
-                    clipped_scores.loc[baseline_mask] = 0.5
-
-            if score_col in cls._AUTO_CENTERED_CHANGE_COMPONENTS:
-                baseline_mask = ok_mask & score_df["method"].eq(
-                    cls._AUTO_BASELINE_METHOD
-                )
-                clipped_scores.loc[baseline_mask] = 0.5
+                clipped_scores = score_values.clip(0.0, 1.0)
             valid_mask = ok_mask & np.isfinite(clipped_scores)
             score_df.loc[valid_mask, score_col] = clipped_scores.loc[valid_mask]
-            overall_weighted_sum.loc[valid_mask] += (
-                clipped_scores.loc[valid_mask] * score_weight
-            )
             overall_weight_sum.loc[valid_mask] += score_weight
+            has_supported_metric |= valid_mask
 
-        scoreable_mask = ok_mask & (overall_weight_sum > 0)
-        if not scoreable_mask.any():
+        scoreable_mask = ok_mask & has_supported_metric
+        eligible_mask = score_df.get(
+            "eligible_for_auto", pd.Series(True, index=score_df.index)
+        ).astype(bool)
+        selection_mask = scoreable_mask & eligible_mask
+        if not selection_mask.any():
             raise ValueError(
                 "No Auto normalization candidate produced valid metrics."
             )
 
-        score_df.loc[scoreable_mask, "auto_score"] = (
-            overall_weighted_sum.loc[scoreable_mask] / planned_weight
+        score_df["auto_score"] = weighted_component_scores(
+            score_df,
+            score_weights
+            if score_weights is not None
+            else cls._AUTO_SCORE_COMPONENT_WEIGHTS,
+            supported_components=supported,
+        ).where(scoreable_mask)
+        structure_weight = resolved_weights[cls._AUTO_STRUCTURE_SCORE_COL]
+        structure = score_df[cls._AUTO_STRUCTURE_SCORE_COL]
+        score_df["sample_structure_penalty"] = (
+            (1.0 - structure.fillna(0.0)) * structure_weight / planned_weight
+            if supported[cls._AUTO_STRUCTURE_SCORE_COL]
+            else 0.0
         )
+        score_df.loc[~scoreable_mask, "sample_structure_penalty"] = np.nan
         score_df["planned_metric_weight"] = planned_weight
+        for key, weight in resolved_weights.items():
+            score_df[f"weight_{key}"] = weight
+        score_df.attrs["score_weight_provenance"] = score_weight_provenance(
+            score_weights,
+            tuple(cls._AUTO_SCORE_COMPONENT_WEIGHTS),
+            defaults=cls._AUTO_SCORE_COMPONENT_WEIGHTS,
+        )
         score_df.loc[scoreable_mask, "available_metric_weight"] = (
             overall_weight_sum.loc[scoreable_mask]
         )
-        baseline_scoreable_mask = scoreable_mask & score_df["method"].eq(
-            cls._AUTO_BASELINE_METHOD
-        )
-        score_df.loc[baseline_scoreable_mask, "auto_score"] = 0.5
-
         score_df["_conservative_order"] = score_df["method"].map(
             cls._AUTO_CONSERVATIVE_ORDER
         )
@@ -776,8 +884,13 @@ class DataNormalizer(DatasetProcessor):
             score_df,
             score_column="auto_score",
             tie_breakers=(("_conservative_order", True), ("method", True)),
-            eligible_mask=scoreable_mask,
+            eligible_mask=selection_mask,
         )
+        if candidate_rank.empty:
+            raise ValueError(
+                "No positive normalization weight applies to input-supported "
+                "metrics."
+            )
         selected_idx = candidate_rank.index[0]
 
         score_df.loc[selected_idx, "selected"] = True
@@ -785,6 +898,31 @@ class DataNormalizer(DatasetProcessor):
         margin = selection_utils.selection_margin(candidate_rank["auto_score"])
 
         score_df["selection_margin"] = margin
+        reasons = score_df.get(
+            "error", pd.Series(None, index=score_df.index, dtype=object)
+        ).copy()
+        reasons.loc[ok_mask & ~has_supported_metric] = (
+            "No finite input-supported normalization metric."
+        )
+        reasons.loc[~eligible_mask] = (
+            "Scoring reference excluded by auto_methods."
+        )
+        score_df.attrs["scorecard"] = build_scorecard(
+            score_df.assign(ineligibility_reason=reasons),
+            stage="normalization",
+            profile="full",
+            weights=score_weights
+            if score_weights is not None
+            else cls._AUTO_SCORE_COMPONENT_WEIGHTS,
+            supported_components=supported,
+            eligible_mask=selection_mask,
+            tie_breakers=(("_conservative_order", True), ("method", True)),
+            metadata={
+                "baseline_method": cls._AUTO_BASELINE_METHOD,
+                "sample_structure_max": 1.0,
+                "qc_rle_reference": "heldout_same_material",
+            },
+        )
         return score_df
 
     @classmethod
@@ -794,11 +932,16 @@ class DataNormalizer(DatasetProcessor):
         """Build the concise user-facing Auto normalization summary table."""
         summary_cols = [
             "method",
+            "benchmark_role",
+            "eligible_for_auto",
             "implementation",
             "implementation_provenance",
             "normalization_applied",
             "log_transform_applied",
+            "reference_support",
             "status",
+            "fit_status",
+            "evaluation_status",
             "selected",
             "auto_score",
             "rle_alignment_change_score",
@@ -844,11 +987,16 @@ class DataNormalizer(DatasetProcessor):
 
         ordered_cols = [
             "method",
+            "benchmark_role",
+            "eligible_for_auto",
             "implementation",
             "implementation_provenance",
             "normalization_applied",
             "log_transform_applied",
+            "reference_support",
             "status",
+            "fit_status",
+            "evaluation_status",
             "selected",
             "overall_score",
             "rle_alignment_change_score",
@@ -865,7 +1013,23 @@ class DataNormalizer(DatasetProcessor):
             "numerical_domain",
             "error",
         ]
-        return summary[ordered_cols]
+        diagnostics = [
+            f"{metric}_{phase}"
+            for metric in cls._QC_DIAGNOSTIC_METRICS
+            for phase in ("before", "after")
+        ]
+        diagnostics.extend(
+            [
+                "sample_structure_penalty",
+                "rle_reference_qc_count",
+                "rle_reference_folds",
+                "qc_reference_pool_count",
+            ]
+        )
+        return pd.concat(
+            [summary[ordered_cols], score_df.reindex(columns=diagnostics)],
+            axis=1,
+        )
 
     # =========================================================================
     # Mathematical Operators (Sample-wise & Global)
@@ -873,8 +1037,20 @@ class DataNormalizer(DatasetProcessor):
     @staticmethod
     def calc_tic_normalization(df: pd.DataFrame) -> pd.DataFrame:
         """Apply Total Ion Current (TIC) normalization sample-wise."""
-        col_sums = df.sum(axis="index").replace(0, 1)
-        return df.div(col_sums, axis="columns") * col_sums.median()
+        col_sums = df.sum(axis="index", min_count=1)
+        valid = np.isfinite(col_sums) & col_sums.gt(0)
+        if not valid.any():
+            raise ValueError(
+                "TIC has no finite positive sample total for its reference."
+            )
+        if (df.notna().any(axis="index") & ~valid).any():
+            raise ValueError(
+                "TIC found a nonpositive or nonfinite observed sample total."
+            )
+        return (
+            df.div(col_sums.where(valid), axis="columns")
+            * col_sums[valid].median()
+        )
 
     @staticmethod
     def calc_median_normalization(df: pd.DataFrame) -> pd.DataFrame:
@@ -883,8 +1059,31 @@ class DataNormalizer(DatasetProcessor):
         return df.div(col_medians, axis="columns") * col_medians.median()
 
     @staticmethod
+    def _reference_spectrum(df, qc_cols, method, audit):
+        """Record the median reference's source and observed support."""
+        has_qc = qc_cols is not None and len(qc_cols) > 0
+        pool = df.loc[:, qc_cols] if has_qc else df
+        source = "pooled_qc" if has_qc else "all_analytical_samples"
+        if not has_qc:
+            logger.warning(f"No QCs for {method}. Using the all-sample median.")
+        usable = pool.gt(0) & np.isfinite(pool)
+        spectrum = pool.where(usable).median(axis="columns")
+        if spectrum.isna().all():
+            raise ValueError(
+                f"{method}: {source} reference has no finite positive values."
+            )
+        if audit is not None:
+            audit.update(
+                reference_source=source,
+                reference_pool_size=pool.shape[1],
+                reference_observed_samples=int(usable.any(axis="index").sum()),
+                reference_observed_features=int(spectrum.notna().sum()),
+            )
+        return spectrum
+
+    @staticmethod
     def calc_pqn_normalization(
-        df: pd.DataFrame, qc_cols: pd.Index | None = None
+        df: pd.DataFrame, qc_cols: pd.Index | None = None, *, audit=None
     ) -> pd.DataFrame:
         """
         Apply Probabilistic Quotient Normalization sample-wise.
@@ -896,13 +1095,9 @@ class DataNormalizer(DatasetProcessor):
         """
         df_safe = df.replace({0: np.nan})
 
-        if qc_cols is not None and not qc_cols.empty:
-            ref_spectrum = df_safe[qc_cols].median(axis="columns")
-        else:
-            logger.warning("No QCs for PQN. Using global median.")
-            ref_spectrum = df_safe.median(axis="columns")
-
-        ref_spectrum = ref_spectrum.replace({0: np.nan})
+        ref_spectrum = DataNormalizer._reference_spectrum(
+            df_safe, qc_cols, "PQN", audit
+        )
         quotients = df_safe.div(ref_spectrum, axis="index")
         median_quotients = quotients.median(axis="index")
 
@@ -941,6 +1136,11 @@ class DataNormalizer(DatasetProcessor):
 
         sorted_arr = np.sort(origin_arr, axis=0)
         non_nas = rows - np.isnan(sorted_arr).sum(axis=0)
+        reference_count = np.count_nonzero(non_nas)
+        if not reference_count:
+            raise ValueError(
+                "Quantile normalization has no observations for its reference."
+            )
 
         row_means = np.zeros(rows, dtype=np.float64)
         x_target = np.linspace(0, 1, rows)
@@ -954,7 +1154,7 @@ class DataNormalizer(DatasetProcessor):
             x = np.linspace(0, 1, non_na)
             row_means += np.interp(x_target, x, y)
 
-        row_means /= float(cols)
+        row_means /= reference_count
 
         # Map values to reference
         normed_arr = np.full((rows, cols), np.nan, dtype=np.float64)
@@ -973,8 +1173,8 @@ class DataNormalizer(DatasetProcessor):
             interp_vals = np.interp(rank_percentiles, x_target, row_means)
             normed_arr[valid, j] = interp_vals
 
-        res_df = df.copy()
-        res_df.iloc[:, :] = normed_arr
+        res_df = pd.DataFrame(normed_arr, index=df.index, columns=df.columns)
+        res_df.attrs.update(df.attrs)
         return res_df
 
     @staticmethod
@@ -983,6 +1183,8 @@ class DataNormalizer(DatasetProcessor):
         qc_cols: pd.Index,
         kde_points: int = 1000,
         n_jobs: int = -1,
+        *,
+        audit=None,
     ) -> pd.DataFrame:
         """Apply Maximal Density Fold Change (MDFC) normalization.
 
@@ -998,12 +1200,9 @@ class DataNormalizer(DatasetProcessor):
         """
         df_safe = df.replace({0: np.nan})
 
-        # Define high-quality reference spectrum
-        if qc_cols is not None and not qc_cols.empty:
-            ref_spectrum = df_safe[qc_cols].median(axis="columns")
-        else:
-            logger.warning("No QCs for MDFC. Using global median fallback.")
-            ref_spectrum = df_safe.median(axis="columns")
+        ref_spectrum = DataNormalizer._reference_spectrum(
+            df_safe, qc_cols, "MDFC", audit
+        )
 
         # Extract strictly decoupled numpy arrays to prevent memory leak
         log2_ref = np.log2(ref_spectrum.replace({0: np.nan})).values
@@ -1013,29 +1212,41 @@ class DataNormalizer(DatasetProcessor):
         # Pure function: Process a chunk to avoid IPC overhead
         def _process_mdfc_chunk(
             chunk_arr: np.ndarray, ref_arr: np.ndarray, pts: int
-        ) -> np.ndarray:
+        ) -> tuple[np.ndarray, list[dict]]:
             """Process a chunk of samples independently."""
             out_chunk = np.empty_like(chunk_arr, dtype=np.float64)
             num_cols = chunk_arr.shape[1]
+            actions = []
 
             for i in range(num_cols):
                 sample_vals = chunk_arr[:, i]
-                valid = ~np.isnan(sample_vals) & ~np.isnan(ref_arr)
+                valid = (
+                    (sample_vals > 0)
+                    & np.isfinite(sample_vals)
+                    & np.isfinite(ref_arr)
+                )
+                overlap = int(valid.sum())
 
                 # Fallback 1: Insufficient overlapping features
-                if valid.sum() < 10:
+                if overlap < 10:
                     out_chunk[:, i] = sample_vals
+                    actions.append(
+                        {
+                            "action": "passthrough",
+                            "reason": "insufficient_overlap",
+                            "overlapping_features": overlap,
+                        }
+                    )
                     continue
 
                 log_fc = np.log2(sample_vals[valid]) - ref_arr[valid]
                 clean_log_fc = log_fc[np.isfinite(log_fc)]
 
                 # Fallback 2: Zero variance or extreme data scarcity
-                if len(clean_log_fc) < 10 or np.var(clean_log_fc) < 1e-8:
-                    if len(clean_log_fc) > 0:
-                        shift = np.median(clean_log_fc)
-                    else:
-                        shift = 0.0
+                action, reason = "kde", "density_mode"
+                if np.var(clean_log_fc) < 1e-8:
+                    shift = np.median(clean_log_fc)
+                    action, reason = "median_shift", "low_variance"
                 else:
                     try:
                         # Kernel Density Estimation
@@ -1046,19 +1257,31 @@ class DataNormalizer(DatasetProcessor):
                         density = kde.evaluate(grid)
 
                         # Fallback 3: KDE produced flat or invalid density
-                        if np.max(density) == 0 or np.isnan(density).any():
+                        if (
+                            np.max(density) == 0
+                            or not np.isfinite(density).all()
+                        ):
                             shift = np.median(clean_log_fc)
+                            action, reason = "median_shift", "invalid_density"
                         else:
                             shift = grid[np.argmax(density)]
                     except (ValueError, np.linalg.LinAlgError):
                         # Fallback 4: KDE singular matrix failure
                         shift = np.median(clean_log_fc)
+                        action, reason = "median_shift", "kde_failure"
 
                 # Apply back-transformation
                 norm_factor = 2**shift
                 out_chunk[:, i] = sample_vals / norm_factor
+                actions.append(
+                    {
+                        "action": action,
+                        "reason": reason,
+                        "overlapping_features": overlap,
+                    }
+                )
 
-            return out_chunk
+            return out_chunk, actions
 
         # Calculate safe threading and optimal chunking strategy
         actual_cores = (os.cpu_count() or 1) if n_jobs == -1 else n_jobs
@@ -1084,9 +1307,22 @@ class DataNormalizer(DatasetProcessor):
             )
 
         # Reconstruct the output DataFrame
-        res_df = df.copy()
-        if normed_chunks:
-            res_df.iloc[:, :] = np.column_stack(normed_chunks)
+        res_df = pd.DataFrame(
+            np.column_stack([chunk for chunk, _ in normed_chunks]),
+            index=df.index,
+            columns=df.columns,
+        )
+        res_df.attrs.update(df.attrs)
+        if audit is not None:
+            actions = [
+                row
+                for _, chunk_actions in normed_chunks
+                for row in chunk_actions
+            ]
+            audit["sample_actions"] = actions
+            audit["scaled_samples"] = sum(
+                row["action"] != "passthrough" for row in actions
+            )
 
         return res_df.fillna(0)
 
@@ -1102,6 +1338,10 @@ class DataNormalizer(DatasetProcessor):
         if df_target.empty:
             raise ValueError("No target samples (QC/Actual) available.")
         return df_target
+
+    def _method_implementation(self, method: str) -> str:
+        """Use the stage preference for VSN and Python for the other methods."""
+        return self.config["implementation"] if method == "VSN" else "python"
 
     def _apply_normalization_candidate(
         self,
@@ -1120,11 +1360,7 @@ class DataNormalizer(DatasetProcessor):
         meta_stamps: dict[str, Any] = {
             "norm_method": method,
             "is_logged": False,
-            "implementation": (
-                "r"
-                if method == "VSN" and self.config.get("implementation") == "r"
-                else "python"
-            ),
+            "implementation": self._method_implementation(method),
         }
 
         # ---------------------------------------------------------------------
@@ -1138,15 +1374,30 @@ class DataNormalizer(DatasetProcessor):
                 df_norm = self.calc_median_normalization(df_norm)
             elif method == "PQN":
                 qc_cols = self.qc_data.columns
-                df_norm = self.calc_pqn_normalization(df_norm, qc_cols)
+                support = meta_stamps["reference_support"] = {}
+                df_norm = self.calc_pqn_normalization(
+                    df_norm, qc_cols, audit=support
+                )
             elif method == "MDFC":
                 qc_cols = self.qc_data.columns
                 n_cores = self.config.get("n_jobs", -1)
+                support = meta_stamps["reference_support"] = {}
                 df_norm = self.calc_mdfc_normalization(
-                    df_norm, qc_cols=qc_cols, n_jobs=n_cores
+                    df_norm, qc_cols=qc_cols, n_jobs=n_cores, audit=support
                 )
+                ids = df_target.columns.get_level_values(
+                    self.dataset.schema.sample_id
+                )
+                for sample, action in zip(
+                    ids, support["sample_actions"], strict=True
+                ):
+                    action["sample"] = sample
 
             meta_stamps["normalization_applied"] = method != "ROBUST_LOG_ONLY"
+            if method == "MDFC":
+                meta_stamps["normalization_applied"] = (
+                    support["scaled_samples"] > 0
+                )
             # Do not let robust_log2_transform silently floor a bad linear
             # prediction. Validate on the physical scale before logging.
             self._validate_candidate_domain(
@@ -1176,14 +1427,15 @@ class DataNormalizer(DatasetProcessor):
         # ---------------------------------------------------------------------
         elif method == "VSN":
             meta_stamps["normalization_applied"] = True
-            if self.config.get("implementation", "python") == "r":
+            if meta_stamps["implementation"] == "r":
                 from ..r_backend import run_r_method
 
                 df_norm, provenance = run_r_method(
                     "VSN",
-                    df_norm,
+                    prepare_vsn_input(df_norm),
                     seed=int(self.config["global_seed"]),
                 )
+                df_norm = df_norm.reindex(index=df_target.index)
                 meta_stamps["implementation_provenance"] = [provenance]
             else:
                 df_norm, vsn_meta = self.calc_vsn_normalization(df_norm)
@@ -1261,6 +1513,32 @@ class DataNormalizer(DatasetProcessor):
         clean_obj.attrs.pop("scale_method", None)
         return clean_obj
 
+    def _study_dispersion_delivery(self, result, reference):
+        """Detect complete loss of typical variation in biological samples."""
+        role = self.dataset.schema.sample_type
+        mask = np.asarray(
+            reference.columns.get_level_values(role)
+            == self.dataset.schema.roles.actual
+        )
+        before = reference.loc[:, mask].to_numpy(dtype=float)
+        after = result.loc[:, mask].to_numpy(dtype=float)
+        supported = np.isfinite(before).sum(axis=1) >= 3
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            before_median = np.nanmedian(before, axis=1, keepdims=True)
+            after_median = np.nanmedian(after, axis=1, keepdims=True)
+            before_mad = np.nanmedian(np.abs(before - before_median), axis=1)
+            after_mad = np.nanmedian(np.abs(after - after_median), axis=1)
+        variable = supported & (before_mad > 0)
+        collapsed = variable & (after_mad == 0)
+        return {
+            "input_variable_features": int(variable.sum()),
+            "collapsed_features": int(collapsed.sum()),
+            "complete_collapse": bool(
+                variable.any() and collapsed[variable].all()
+            ),
+        }
+
     def _select_auto_normalization(
         self, df_target: pd.DataFrame
     ) -> pd.DataFrame:
@@ -1276,9 +1554,21 @@ class DataNormalizer(DatasetProcessor):
 
         records: list[dict[str, object]] = []
         candidate_outputs: dict[str, tuple[pd.DataFrame, dict[str, Any]]] = {}
+        configured = self.config.get("auto_methods")
+        candidates = (
+            list(self._AUTO_CANDIDATES)
+            if configured is None
+            else [
+                NORMALIZATION_METHODS.canonicalize(name) for name in configured
+            ]
+        )
+        methods_to_evaluate = list(candidates)
+        if self._AUTO_BASELINE_METHOD not in methods_to_evaluate:
+            methods_to_evaluate.insert(0, self._AUTO_BASELINE_METHOD)
 
-        for method in self._AUTO_CANDIDATES:
+        for method in methods_to_evaluate:
             meta_stamps = {}
+            fit_status = "failed"
             apply_external_log = self._uses_external_log_for_method(method)
             logger.info(
                 f"Evaluating Auto normalization candidate: {method} "
@@ -1294,11 +1584,27 @@ class DataNormalizer(DatasetProcessor):
                 domain = self._validate_candidate_domain(
                     df_norm, df_target, meta_stamps
                 )
+                dispersion = self._study_dispersion_delivery(df_norm, df_target)
+                domain["study_dispersion"] = dispersion
+                if dispersion["complete_collapse"]:
+                    raise ValueError(
+                        "Normalization collapsed study-sample MAD to zero "
+                        "for every "
+                        "originally variable feature. Excluded from AUTO."
+                    )
                 if meta_stamps.get("vsn_converged") is False:
                     raise ValueError(
                         "VSN optimization did not converge; excluded from AUTO."
                     )
+                if method == "MDFC" and not meta_stamps.get(
+                    "normalization_applied"
+                ):
+                    raise ValueError(
+                        "MDFC: insufficient feature overlap to scale any "
+                        "sample."
+                    )
 
+                fit_status = "ok"
                 candidate_obj = self._finalize_normalized_object(
                     df_norm, meta_stamps
                 )
@@ -1318,6 +1624,8 @@ class DataNormalizer(DatasetProcessor):
                     ),
                     "log_transform_applied": apply_external_log,
                     "status": "ok",
+                    "fit_status": "ok",
+                    "evaluation_status": "ok",
                     "error": "",
                     "numerical_domain": domain,
                     **auto_metrics,
@@ -1329,34 +1637,56 @@ class DataNormalizer(DatasetProcessor):
                 )
                 record = {
                     "method": method,
-                    "implementation": (
-                        "r"
-                        if method == "VSN"
-                        and self.config.get("implementation") == "r"
-                        else "python"
-                    ),
+                    "implementation": self._method_implementation(method),
                     "implementation_provenance": meta_stamps.get(
                         "implementation_provenance", []
                     ),
-                    "normalization_applied": method != "ROBUST_LOG_ONLY",
+                    "normalization_applied": meta_stamps.get(
+                        "normalization_applied", False
+                    ),
                     "log_transform_applied": apply_external_log,
                     "status": "failed",
+                    "fit_status": fit_status,
+                    "evaluation_status": "failed"
+                    if fit_status == "ok"
+                    else "not_run",
                     "error": str(exc),
                     "numerical_domain": meta_stamps.get("numerical_domain"),
                 }
                 for metric in self._AUTO_SCORE_COMPONENT_WEIGHTS:
                     record[metric] = float("nan")
 
+            # The selected model retains the per-sample actions separately.
+            support = meta_stamps.get("reference_support", {})
+            record["reference_support"] = {
+                key: value
+                for key, value in support.items()
+                if key != "sample_actions"
+            }
+            record["eligible_for_auto"] = method in candidates
+            record["benchmark_role"] = (
+                "production" if method in candidates else "reference"
+            )
             records.append(record)
 
-        scored_candidates = self._score_normalization_candidates(records)
+        score_weight_info = score_weight_provenance(
+            self.config.get("score_weights"),
+            tuple(self._AUTO_SCORE_COMPONENT_WEIGHTS),
+            defaults=self._AUTO_SCORE_COMPONENT_WEIGHTS,
+        )
+        scored_candidates = self._score_normalization_candidates(
+            records,
+            score_weights=self.config.get("score_weights"),
+        )
         auto_summary = self._summarize_auto_norm_scores(scored_candidates)
         score_parts = []
         for _, row in auto_summary.iterrows():
             method_name = str(row["method"])
             status = str(row["status"])
             score = su.finite_or_nan(row.get("overall_score"))
-            if status == "ok" and np.isfinite(score):
+            if row.get("benchmark_role") == "reference":
+                score_parts.append(f"{method_name}=scoring reference")
+            elif status == "ok" and np.isfinite(score):
                 score_parts.append(f"{method_name}={score:.3f}")
             else:
                 score_parts.append(f"{method_name}=failed")
@@ -1389,6 +1719,10 @@ class DataNormalizer(DatasetProcessor):
                     "selected_method": selected_method,
                     "selected_label": selected_method,
                     "is_auto": True,
+                    "auto_methods": list(candidates),
+                    "qc_rle_reference": "heldout_same_material",
+                    "sample_structure_max": 1.0,
+                    "qc_pool_column": self.config.get("qc_pool_column"),
                     "requested_implementation": self.config.get(
                         "implementation", "python"
                     ),
@@ -1399,13 +1733,47 @@ class DataNormalizer(DatasetProcessor):
                     "selected_score": selected_score,
                     "selection_margin": selected_margin,
                     "candidate_results": auto_summary.to_dict(orient="records"),
+                    "scorecard": scored_candidates.attrs["scorecard"],
+                    "score_weight_provenance": score_weight_info,
                     "numerical_domain": meta_stamps.get("numerical_domain"),
+                    "reference_support": meta_stamps.get(
+                        "reference_support", {}
+                    ),
                     "status": "completed",
                 },
             }
         )
 
         return self._finalize_normalized_object(df_norm, meta_stamps)
+
+    def fit_full(self) -> FullFitResult:
+        """One explicit normalization fit/transform without plot diagnostics."""
+        if str(self.config.get("norm_method", "AUTO")).upper() == "AUTO":
+            raise ValueError(
+                "fit_full requires an explicit normalization method"
+            )
+        started = time.perf_counter()
+        frame = self.apply_normalization()
+        seconds = time.perf_counter() - started
+        selection = frame.attrs["selection"]
+        return FullFitResult(
+            frame,
+            seconds,
+            self.config["norm_method"],
+            selection["implementation"],
+            {
+                "effective_config": dict(self.config),
+                "selection": selection,
+                "provenance": selection.get("implementation_provenance", []),
+                "native_parameters": {
+                    k: v for k, v in frame.attrs.items() if k.startswith("vsn_")
+                },
+                "timing_scope": (
+                    "required preparation, normalization fit and transform; "
+                    "no scoring/plots"
+                ),
+            },
+        )
 
     def apply_normalization(self) -> pd.DataFrame:
         """Execute normalization workflow to generate a Clean_Dataset.
@@ -1423,23 +1791,10 @@ class DataNormalizer(DatasetProcessor):
             strict=False,
         )
 
-        implementation = self.config.get("implementation", "python")
-        if implementation == "r":
-            if method not in {"VSN", "AUTO"}:
-                raise ValueError(
-                    "R normalization requires norm_method='VSN' or 'Auto'; "
-                    "other explicit methods have no original R adapter."
-                )
-            if self.dataset.context.is_logged:
-                raise ValueError(
-                    "R VSN requires unlogged intensities; the dataset is "
-                    "already log-transformed."
-                )
-            if self.dataset.context.is_scaled:
-                raise ValueError(
-                    "R VSN requires unscaled intensities; the dataset is "
-                    "already scaled."
-                )
+        if self.dataset.context.is_logged:
+            raise ValueError("Normalization input is already log-transformed.")
+        if self.dataset.context.is_scaled:
+            raise ValueError("Normalization input is already scaled.")
 
         if method == "AUTO":
             return self._select_auto_normalization(df_target)
@@ -1453,23 +1808,43 @@ class DataNormalizer(DatasetProcessor):
         domain = self._validate_candidate_domain(
             df_norm, df_target, meta_stamps
         )
+        dispersion = self._study_dispersion_delivery(df_norm, df_target)
+        domain["study_dispersion"] = dispersion
+        if dispersion["complete_collapse"]:
+            logger.warning(
+                "{} normalization collapsed study-sample MAD to zero for all "
+                "variable features.",
+                method,
+            )
         meta_stamps["selection"] = {
             "requested_method": method,
             "selected_method": method,
             "selected_label": method,
             "is_auto": False,
-            "implementation": implementation,
-            "requested_implementation": implementation,
+            "qc_rle_reference": "heldout_same_material",
+            "implementation": meta_stamps["implementation"],
+            "requested_implementation": self.config["implementation"],
             "implementation_provenance": meta_stamps.get(
                 "implementation_provenance", []
             ),
             "selected_score": None,
             "selection_margin": None,
             "candidate_results": [],
+            "score_weight_provenance": score_weight_provenance(
+                self.config.get("score_weights"),
+                tuple(self._AUTO_SCORE_COMPONENT_WEIGHTS),
+                defaults=self._AUTO_SCORE_COMPONENT_WEIGHTS,
+            ),
             "numerical_domain": domain,
+            "reference_support": meta_stamps.get("reference_support", {}),
             "status": (
                 "degraded"
-                if meta_stamps.get("vsn_converged") is False
+                if dispersion["complete_collapse"]
+                or meta_stamps.get("vsn_converged") is False
+                or (
+                    method == "MDFC"
+                    and not meta_stamps.get("normalization_applied")
+                )
                 else "completed"
             ),
         }

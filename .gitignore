@@ -38,6 +38,8 @@ MANIFEST
 venv/
 env/
 .env
+.env.*
+!.env.example
 .venv
 ENV/
 env.bak/
@@ -130,6 +132,12 @@ desktop.ini
 
 # Local temporary work
 /tmp/
+/.tmp/
+# Local assistant state and project-specific agent instructions
+/.codex/
+/.agents/
+# Historical implementation reviews and local comparison archives
+/docs/archive/
 
 # Generated tutorial reports; source inputs and notebook outputs are retained
 examples/tutorial_output/

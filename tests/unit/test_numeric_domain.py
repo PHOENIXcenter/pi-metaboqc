@@ -58,7 +58,9 @@ def test_partial_targets_do_not_use_other_imputations_as_floor_evidence():
     output = logged.copy()
     output.iloc[0, 1:] = [np.log2(1.01), -1]
     result, report = repair_imputed_log_values(
-        output, logged, role_labels=np.array(["S"] * 3),
+        output,
+        logged,
+        role_labels=np.array(["S"] * 3),
         target_mask=np.array([[False, False, True]]),
     )
     assert np.expm1(result.iloc[0, 2] * np.log(2)) == pytest.approx(50)
@@ -91,7 +93,8 @@ def test_imputation_global_fallback_stays_inside_role():
     assert report["role_global_fallback_count"] == 2
     with pytest.raises(ValueError, match="No positive training evidence"):
         repair_imputed_log_values(
-            pd.DataFrame([[3, -1]]), pd.DataFrame([[3, np.nan]]),
+            pd.DataFrame([[3, -1]]),
+            pd.DataFrame([[3, np.nan]]),
             role_labels=np.array(["QC", "Sample"]),
         )
 

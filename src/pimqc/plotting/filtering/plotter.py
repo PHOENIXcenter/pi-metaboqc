@@ -49,11 +49,13 @@ class FilteringPlotter(
         """
         result = frame.copy()
         if "Stage1_Status" in result:
-            result["Stage1_Status"] = result["Stage1_Status"].replace({
-                "MAR": "R-route",
-                "MNAR": "S-route",
-                "MNAR (Group)": "S-route (Group)",
-                "MNAR (QC)": "S-route (QC)",
-                "MNAR (Group & QC)": "S-route (Group & QC)",
-            })
+            result["Stage1_Status"] = result["Stage1_Status"].replace(
+                {
+                    "MAR": "R-route",
+                    "MNAR": "S-route",
+                    "MNAR (Group)": "S-route (Group)",
+                    "MNAR (QC)": "S-route (QC)",
+                    "MNAR (Group & QC)": "S-route (Group & QC)",
+                }
+            )
         return result

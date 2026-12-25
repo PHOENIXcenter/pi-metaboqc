@@ -48,11 +48,12 @@ function(mat, params) {
 class WaveICARCorrector:
     """Call original WaveICA2.0 on chronologically ordered non-Blank samples.
 
-The upstream function has no frozen-model prediction interface. Blank samples
-are therefore excluded completely and left unchanged, rather than estimated
-with a different algorithm. At least ten uniquely ordered non-Blank samples
-are required by the original GAM smoother's default basis dimension.
-"""
+    The upstream function has no frozen-model prediction interface. Blank
+    samples
+    are therefore excluded completely and left unchanged, rather than estimated
+    with a different algorithm. At least ten uniquely ordered non-Blank samples
+    are required by the original GAM smoother's default basis dimension.
+    """
 
     def __init__(
         self,
@@ -82,7 +83,7 @@ are required by the original GAM smoother's default basis dimension.
         self.random_state = random_state
         self.provenance: dict[str, Any] = {}
 
-    def fit_transform(
+    def _fit_full_stage(
         self,
         intensity_df: pd.DataFrame,
         order_array: np.ndarray,
@@ -177,3 +178,60 @@ are required by the original GAM smoother's default basis dimension.
         }
         self.provenance = provenance
         return {"WaveICA corrected": (result, None)}
+
+    def _fit_full(self, frame, order, batch_array=None, blank_mask=None):
+        return next(
+            iter(self._fit_full_stage(frame, order, blank_mask).values())
+        )[0]
+
+    def fit_transform(
+        self,
+        intensity_df,
+        order_array,
+        blank_mask=None,
+        batch_array=None,
+        fold_ids=None,
+        qc_mask=None,
+        plan=None,
+    ):
+        """Run the original R Full kernel and the shared held-out adapter."""
+        if plan is not None:
+            fold_ids = np.asarray(plan.fold_ids)
+        from copy import deepcopy
+        from .waveica_validation import waveica_oof
+        from .execution import run_full_fit, run_oof_validation
+
+        execution = {}
+        full = run_full_fit(
+            lambda: self._fit_full(
+                intensity_df, order_array, batch_array, blank_mask
+            ),
+            execution,
+        )
+        self.diagnostics = {
+            **getattr(self, "diagnostics", {}),
+            "execution": execution,
+        }
+        if fold_ids is None or not np.any(np.asarray(fold_ids) >= 0):
+            return {"WaveICA corrected": (full, None)}
+        provenance = deepcopy(self.provenance)
+        oof, validation = run_oof_validation(
+            lambda: waveica_oof(
+                intensity_df,
+                full,
+                order_array,
+                batch_array,
+                blank_mask,
+                fold_ids,
+                self._fit_full,
+                qc_mask,
+            ),
+            execution,
+            fallback=(None, {"status": "failed"}),
+        )
+        self.provenance = {**provenance, "validation": validation}
+        self.provenance["input_policy"]["oof"] = (
+            "experimental shared held-out adapter"
+        )
+        self.diagnostics = {"validation": validation, "execution": execution}
+        return {"WaveICA corrected": (full, oof)}

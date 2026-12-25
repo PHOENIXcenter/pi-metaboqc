@@ -109,11 +109,7 @@ class AssessmentDashboardMixin:
         )
         ax_corr = _content_axes(
             ax1,
-            width=(
-                0.83
-                if has_outlier_bar
-                else 4.0 / compact_left_width
-            ),
+            width=(0.83 if has_outlier_bar else 4.0 / compact_left_width),
         )
 
         n_batches = batch_corr.shape[0] if batch_corr is not None else 0
@@ -157,11 +153,7 @@ class AssessmentDashboardMixin:
         )
         ax_pca = _content_axes(
             ax3,
-            width=(
-                0.77
-                if has_outlier_bar
-                else 4.0 / compact_right_width
-            ),
+            width=(0.77 if has_outlier_bar else 4.0 / compact_right_width),
         )
 
         self.plot_pca_scatter(
@@ -235,9 +227,7 @@ class AssessmentDashboardMixin:
         )
         ax5.axis("off")
         ax5_top = ax5.inset_axes([0.0, 0.52, 1.0, 0.48])
-        ax5_bot = ax5.inset_axes(
-            [0.0, 0.0, 1.0, 0.48], sharex=ax5_top
-        )
+        ax5_bot = ax5.inset_axes([0.0, 0.0, 1.0, 0.48], sharex=ax5_top)
         self._plot_stat_outliers_bar(
             outliers_df=pca_res["outliers"],
             sample_type=sample_type,

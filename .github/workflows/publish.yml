@@ -5,6 +5,11 @@ on:
     branches: [main, 'codex/**']
   pull_request:
   workflow_dispatch:
+    inputs:
+      run_slow_tests:
+        description: Run complete synthetic and bundled-data acceptance tests
+        type: boolean
+        default: false
   release:
     types: [published]
 
@@ -27,11 +32,15 @@ jobs:
     - name: Install native test dependencies
       run: python -m pip install . pytest ruff build
     - name: Check Python source
-      run: python -m ruff check src tests examples/run_pimqc.py --select E9,F,E501
+      run: python -m ruff check src tests tools examples/run_pimqc.py --select E9,F,E501
+    - name: Check parameter reference against configuration defaults
+      run: python tools/generate_parameter_reference.py --check
     - name: Run native regression suite
       env:
         MPLBACKEND: Agg
-      run: python -m pytest -q
+      run: python -m pytest -m "not slow" -q
+    - name: Check R adapter contracts without R
+      run: python -m pytest tests/reference/contracts -q
     - name: Build and install wheel without source checkout imports
       run: |
         python -m build
@@ -39,16 +48,38 @@ jobs:
         cd "$RUNNER_TEMP"
         python -I -c "from importlib.metadata import version; from importlib.resources import files; import pimqc; from pimqc import run_pipeline; assert pimqc.__version__ == version('pi-metaboqc'); assert files('pimqc').joinpath('resources/demo/pipeline_parameters.toml').is_file(); assert files('pimqc').joinpath('templates/report_comprehensive.md.j2').is_file()"
 
+
+  slow-integration:
+    name: Slow pipeline acceptance tests
+    if: github.event_name == 'release' || github.event.inputs.run_slow_tests == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.13"
+    - name: Install test dependencies
+      run: python -m pip install . pytest
+    - name: Test compact synthetic full workflows
+      env:
+        MPLBACKEND: Agg
+      run: python -m pytest tests/integration/test_pipeline.py -m "slow and not packaged_data" -q
+    - name: Test bundled demo-data workflow
+      env:
+        MPLBACKEND: Agg
+      run: python -m pytest tests/integration/test_pipeline.py -m packaged_data -q
+
   build-and-publish:
     if: github.event_name == 'release' && github.event.action == 'published'
-    needs: verify
+    needs: [verify, slow-integration]
     name: Build and publish Python distribution to PyPI
     runs-on: ubuntu-latest
-    
-    environment: pypi 
-    
+
+    environment: pypi
+
     permissions:
-      id-token: write  
+      id-token: write
       contents: write
 
     steps:
@@ -68,7 +99,7 @@ jobs:
 
     - name: Publish package distributions to PyPI
       uses: pypa/gh-action-pypi-publish@release/v1
-      
+
     - name: Upload release assets to GitHub
       uses: softprops/action-gh-release@v2
       with:

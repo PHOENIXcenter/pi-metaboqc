@@ -1,14 +1,14 @@
-"""Route-aware missing-value imputation and candidate selection.
+"""Cell-level imputation, observed-value benchmarks, and method selection.
 
-MissingValueImputer applies special handling (S-route) such as QRILC or
-censored estimates and reconstruction (R-route) using Median, MinProb, KNN,
-LLS, BPCA, or metric-guided candidate selection. Route labels are operational,
-not inferred statistical missingness mechanisms.
-It evaluates masked reconstruction, distribution fidelity, and sample-structure
-preservation, then records the selected strategy and imputed stage metrics.
+Original gaps with documented censoring use the configured left-tail method.
+Supported reconstruction targets share corrected donors across batches within
+each analytical role. Feature-based routing accepts historical feature labels.
 """
 
 from typing import Any, Callable, Dict, Optional
+from pathlib import Path
+import time
+from dataclasses import replace
 
 import numpy as np
 import pandas as pd
@@ -18,11 +18,13 @@ from sklearn.impute import KNNImputer
 from ...config import resolve_stage_config
 from ...config.schema import normalize_imputation_route_options
 from ...constants import DEFAULT_RANDOM_SEED
+from ...config.schema import IMPUTATION_WEIGHTS
 from ...core import DatasetProcessor, MetaboDataset
 from ...core.routes import (
     R_ROUTE,
     S_ROUTE,
     ROUTE_DEFINITIONS,
+    normalize_route_labels,
     routes_from_metadata,
 )
 from ...plotting.payloads import ImputationPlotPayload, snapshot_dataset
@@ -30,12 +32,26 @@ from ...runtime import log_execution_time
 from ...statistics import metrics as su
 from ...statistics import sample_structure as structure_stats
 from ...statistics import selection as selection_utils
+from ...statistics.weights import (
+    resolve_score_weights,
+    score_weight_provenance,
+    weighted_component_scores,
+)
+from ...statistics.sensitivity import build_scorecard
 from ..audit import ImputationAuditPayload
-from ..numeric_domain import repair_imputed_log_values
+from ..numeric_domain import ImputationFitError, repair_imputed_log_values
+from ..r_backend import RBackendUnavailable
 from ..stage import StageResult
+from ..fit import FullFitResult
 from .bpca import BayesianPCAImputer
-from .methods import IMPUTATION_METHODS
-from .qrilc import impute_qrilc
+from .completion import complete_delivery, eligible_predictions, role_median
+from .lls import impute_lls
+from .holdout_diagnostics import final_holdout_diagnostics
+from .methods import IMPUTATION_METHODS, RECOVERABLE_IMPUTATION_ERRORS
+from .masking import plan_reconstruction_mask
+from .qrilc import impute_qrilc, prepare_qrilc_columns
+from .rf import impute_rf
+from .routing import analytical_blocks, donor_blocks, plan_cell_routing
 from .runner import ImputationStageRunner
 
 
@@ -45,6 +61,7 @@ class MissingValueImputer(DatasetProcessor):
     _RUNTIME_CONFIG_KEYS = frozenset(
         {
             "mar_method",
+            "auto_methods",
             "mnar_method",
             "r_route_method",
             "s_route_method",
@@ -54,9 +71,28 @@ class MissingValueImputer(DatasetProcessor):
             "bpca_components",
             "bpca_max_iter",
             "bpca_tol",
+            "rf_n_estimators",
+            "rf_max_iter",
+            "rf_n_jobs",
             "sim_mask_ratio",
+            "mask_strategy",
+            "mask_seed",
+            "mask_sensitivity",
+            "mask_sensitivity_ratios",
+            "mask_sensitivity_seeds",
+            "mask_sensitivity_scopes",
+            "mask_sensitivity_strategies",
+            "imputation_policy",
+            "censoring_evidence",
+            "completion_policy",
+            "candidate_completion_policy",
+            "r_route_implementation",
+            "s_route_implementation",
+            "completion_min_observed",
+            "completion_qc_pool_column",
             "global_seed",
             "implementation",
+            "score_weights",
         }
     )
 
@@ -75,9 +111,29 @@ class MissingValueImputer(DatasetProcessor):
         sim_mask_ratio: Optional[float] = None,
         global_seed: Optional[int] = None,
         implementation: Optional[str] = None,
+        score_weights: Optional[Dict[str, float]] = None,
         *,
+        auto_methods: Optional[list[str]] = None,
         r_route_method: Optional[str] = None,
         s_route_method: Optional[str] = None,
+        mask_strategy: Optional[str] = None,
+        mask_seed: Optional[int] = None,
+        mask_sensitivity: Optional[bool] = None,
+        mask_sensitivity_ratios: Optional[list[float]] = None,
+        mask_sensitivity_seeds: Optional[list[int]] = None,
+        mask_sensitivity_scopes: Optional[list[str]] = None,
+        mask_sensitivity_strategies: Optional[list[str]] = None,
+        imputation_policy: Optional[str] = None,
+        censoring_evidence: Optional[list[dict[str, str]]] = None,
+        completion_policy: Optional[str] = None,
+        completion_min_observed: Optional[int] = None,
+        completion_qc_pool_column: Optional[str] = None,
+        candidate_completion_policy: Optional[str] = None,
+        r_route_implementation: Optional[str] = None,
+        s_route_implementation: Optional[str] = None,
+        rf_n_estimators: Optional[int] = None,
+        rf_max_iter: Optional[int] = None,
+        rf_n_jobs: Optional[int] = None,
     ) -> None:
         """Initialize the missing-value imputation engine.
 
@@ -87,6 +143,8 @@ class MissingValueImputer(DatasetProcessor):
             mar_method: Legacy alias for ``r_route_method``.
             mnar_method: Legacy alias for ``s_route_method``.
             r_route_method: Reconstruction-route method or ``Auto``.
+            auto_methods: Ordered AUTO benchmark pool, using defaults if
+                omitted.
             s_route_method: Special-handling method, normally QRILC.
             mnar_fraction: Legacy name for the S-route LOD multiplier.
             knn_neighbors: Number of neighbors for the KNN algorithm.
@@ -94,9 +152,20 @@ class MissingValueImputer(DatasetProcessor):
             bpca_components: Number of principal components for BPCA.
             bpca_max_iter: Maximum BPCA EM/Bayesian update steps.
             bpca_tol: BPCA precision-change convergence threshold.
+            rf_n_estimators: Trees per RF target and iteration.
+            rf_max_iter: Maximum missForest-style iterations.
+            rf_n_jobs: Tree workers per target forest for Python or R RF.
             sim_mask_ratio: Ratio for simulated masking during evaluation.
             implementation: ``python`` or optional original-package ``r``.
-                The R path supports R-route BPCA/Auto and S-route QRILC.
+                The R path supports reconstruction BPCA/RF/Auto and censoring
+                QRILC.
+            r_route_implementation: Override the reconstruction backend.
+            s_route_implementation: Override the censoring backend
+                independently.
+            candidate_completion_policy: Score masks with complete or retain
+                delivery. Auto follows the historical evaluation setting.
+            completion_qc_pool_column: Separate QC reconstruction donors by
+                pool while combining corrected injections across batches.
         """
         super().__init__(data)
 
@@ -112,12 +181,21 @@ class MissingValueImputer(DatasetProcessor):
                 "bpca_components": 2,
                 "bpca_max_iter": 100,
                 "bpca_tol": 1e-4,
+                "rf_n_estimators": 100,
+                "rf_max_iter": 10,
+                "rf_n_jobs": 1,
                 "sim_mask_ratio": 0.05,
+                "mask_strategy": "random",
+                "mask_seed": None,
+                "imputation_policy": "role_aware",
+                "censoring_evidence": [],
                 "implementation": "python",
+                "score_weights": None,
             },
             normalize_imputation_route_options(
                 {
                     "mar_method": mar_method,
+                    "auto_methods": auto_methods,
                     "mnar_method": mnar_method,
                     "r_route_method": r_route_method,
                     "s_route_method": s_route_method,
@@ -127,53 +205,114 @@ class MissingValueImputer(DatasetProcessor):
                     "bpca_components": bpca_components,
                     "bpca_max_iter": bpca_max_iter,
                     "bpca_tol": bpca_tol,
+                    "rf_n_estimators": rf_n_estimators,
+                    "rf_max_iter": rf_max_iter,
+                    "rf_n_jobs": rf_n_jobs,
                     "sim_mask_ratio": sim_mask_ratio,
+                    "mask_strategy": mask_strategy,
+                    "mask_seed": mask_seed,
+                    "mask_sensitivity": mask_sensitivity,
+                    "mask_sensitivity_ratios": mask_sensitivity_ratios,
+                    "mask_sensitivity_seeds": mask_sensitivity_seeds,
+                    "mask_sensitivity_scopes": mask_sensitivity_scopes,
+                    "mask_sensitivity_strategies": mask_sensitivity_strategies,
+                    "imputation_policy": imputation_policy,
+                    "censoring_evidence": censoring_evidence,
+                    "completion_policy": completion_policy,
+                    "candidate_completion_policy": candidate_completion_policy,
+                    "r_route_implementation": r_route_implementation,
+                    "s_route_implementation": s_route_implementation,
+                    "completion_min_observed": completion_min_observed,
+                    "completion_qc_pool_column": completion_qc_pool_column,
                     "global_seed": global_seed,
                     "implementation": implementation,
+                    "score_weights": score_weights,
                 }
             ),
         )
 
+        if imp_configs["auto_methods"] is None:
+            imp_configs["auto_methods"] = [
+                "KNN",
+                "Median",
+                "LLS",
+                "BPCA",
+                "MinProb",
+                "QRILC",
+            ]
         self.config.update(imp_configs)
+        # A direct API request can still bundle the experiment with the fit.
+        # TOML switches are dispatched by the pipeline or notebook.
+        self._mask_requested_at_construction = bool(mask_sensitivity)
+
+    @property
+    def _complete_delivery(self):
+        policy = self.config.get("completion_policy", "auto")
+        return policy == "complete" or (
+            policy == "auto"
+            and self.config["imputation_policy"] == "role_aware"
+        )
+
+    @property
+    def _candidate_complete_delivery(self):
+        """Resolve delivery for masked candidates separately from final
+        fitting.
+        """
+        policy = self.config["candidate_completion_policy"]
+        if policy == "auto":
+            return self.config["completion_policy"] != "retain"
+        return policy == "complete"
+
+    @property
+    def _allow_partial_fit(self):
+        """Choose partial kernel output according to the work being
+        performed.
+        """
+        if getattr(self, "_imputation_phase", None) in {
+            "evaluation_mar",
+            "mask_sensitivity",
+        }:
+            return self._candidate_complete_delivery
+        return self.config["completion_policy"] != "retain"
+
+    def _reset_evaluation_state(self) -> None:
+        """Clear transient state created while evaluating reconstruction
+        candidates.
+        """
+        self._evaluation_mask = None
+        self._evaluation_route_targets = None
+        self._masked_delivery_plan = None
 
     def _validate_implementation(self) -> None:
-        """Reject unsupported R choices without substituting Python methods."""
+        """Validate the stage preference and reconstruction policy."""
         implementation = str(
             self.config.get("implementation", "python")
         ).lower()
         if implementation not in {"python", "r"}:
             raise ValueError("implementation must be either 'python' or 'r'.")
         self.config["implementation"] = implementation
-        if implementation != "r":
-            return
-        if self.dataset.context.is_logged or self.dataset.context.is_scaled:
+        if (
+            self.config["imputation_policy"] != "legacy_routes"
+            and IMPUTATION_METHODS.resolve(self.config["mar_method"]).key
+            == "PERSEUS"
+        ):
             raise ValueError(
-                "R imputation requires unlogged, unscaled intensities; "
-                "the stage applies log2(x + 1) before the original R call."
-            )
-        mar_key = IMPUTATION_METHODS.resolve(self.config["mar_method"]).key
-        if mar_key not in {"BPCA", "AUTO"}:
-            raise ValueError(
-                "implementation='r' requires mar_method='BPCA' or 'Auto'; "
-                "use r_route_method='BPCA' or 'Auto'. Other explicit "
-                "R-route methods have no original R adapter."
-            )
-        if str(self.config["mnar_method"]).upper() != "QRILC":
-            raise ValueError(
-                "implementation='r' requires mnar_method='QRILC'; "
-                "the preferred alias is s_route_method='QRILC'. "
-                "Python LOD heuristics are not silently substituted."
+                "Perseus as r_route_method requires "
+                "imputation_policy='legacy_routes'."
             )
 
-    def _method_implementation(self, method: str) -> str:
-        """Resolve AUTO substitutions before execution, never after failure."""
-        key = str(method).replace("-", "").upper()
-        if self.config.get("implementation") == "r" and key in {
-            "BPCA",
-            "QRILC",
-        }:
-            return "r"
-        return "python"
+    def _method_implementation(
+        self, method: str, *, censoring: bool = False
+    ) -> str:
+        """Use the route preference for a dual implementation and Python
+        otherwise.
+        """
+        key = IMPUTATION_METHODS.canonicalize(method, strict=False)
+        route = (
+            "s_route_implementation" if censoring else "r_route_implementation"
+        )
+        requested = self.config[route] or self.config["implementation"]
+        return requested if key in {"BPCA", "QRILC", "RF"} else "python"
 
     def _impute_by_r(
         self,
@@ -187,6 +326,7 @@ class MissingValueImputer(DatasetProcessor):
             return df_log.copy(deep=True)
         from ..r_backend import run_r_method
 
+        qrilc_output = None
         if method == "BPCA":
             parameters = {
                 "n_components": self.config.get("bpca_components", 2),
@@ -194,12 +334,34 @@ class MissingValueImputer(DatasetProcessor):
                 "threshold": self.config.get("bpca_tol", 1e-4),
             }
         elif method == "QRILC":
+            qrilc_output, supported = prepare_qrilc_columns(
+                df_log,
+                constant_extension=not self._allow_partial_fit,
+            )
+            df_log = df_log.loc[:, supported]
+            if not df_log.isna().any().any():
+                return qrilc_output
             parameters = {"tune_sigma": 1.0}
+        elif method == "RF":
+            parameters = {
+                "n_estimators": self.config["rf_n_estimators"],
+                "max_iter": self.config["rf_max_iter"],
+                "n_jobs": self.config["rf_n_jobs"],
+            }
         else:
             raise ValueError(f"Unsupported R imputation method: {method}.")
         result, provenance = run_r_method(
-            method, df_log, seed=global_seed, **parameters
+            method,
+            df_log,
+            seed=global_seed,
+            allow_partial_predictions=self._allow_partial_fit,
+            **parameters,
         )
+        if method == "RF" and not provenance.get("diagnostics", {}).get(
+            "fit_executed", True
+        ):
+            # The caller records support diagnostics; no original R fit ran.
+            return result
         roles = []
         if len(self.qc_data.columns.intersection(df_log.columns)):
             roles.append("QC")
@@ -216,6 +378,9 @@ class MissingValueImputer(DatasetProcessor):
                 "sample_count": len(df_log.columns),
             }
         )
+        if qrilc_output is not None:
+            qrilc_output.loc[:, result.columns] = result
+            return qrilc_output
         return result
 
     # =========================================================================
@@ -324,6 +489,7 @@ class MissingValueImputer(DatasetProcessor):
         Returns:
             Dataframe with constant imputation applied.
         """
+        imp_mode = imp_mode.lower()
         if imp_mode in ("row", "row-wise", "row min"):
             raw_mins = df_log.min(axis=1)
         elif imp_mode in ("column", "column-wise", "column min"):
@@ -345,6 +511,7 @@ class MissingValueImputer(DatasetProcessor):
         df_log: pd.DataFrame,
         tune_sigma: float = 1.0,
         global_seed: int = DEFAULT_RANDOM_SEED,
+        constant_extension: bool = True,
     ) -> pd.DataFrame:
         """Impute missing values using QRILC logic for left-censored data.
 
@@ -361,7 +528,12 @@ class MissingValueImputer(DatasetProcessor):
         documented positive-output policy after reconstruction.
 
         """
-        return impute_qrilc(df_log, tune_sigma=tune_sigma, seed=global_seed)
+        return impute_qrilc(
+            df_log,
+            tune_sigma=tune_sigma,
+            seed=global_seed,
+            constant_extension=constant_extension,
+        )
 
     @staticmethod
     def impute_by_knn(
@@ -399,95 +571,8 @@ class MissingValueImputer(DatasetProcessor):
     def impute_by_lls(
         df_log: pd.DataFrame, n_neighbors: int = 15
     ) -> pd.DataFrame:
-        """Impute missing values using Local Least Squares (LLS) regression.
-
-        Finds 'k' complete features that are highly correlated with the target
-        feature, and constructs a local linear regression model to predict
-        the missing values.
-        """
-        arr_log = df_log.values
-        res_arr = arr_log.copy()
-
-        # Identify complete features to serve as the candidate neighbor pool
-        complete_mask = ~np.isnan(arr_log).any(axis=1)
-        complete_features = arr_log[complete_mask]
-        n_complete = complete_features.shape[0]
-
-        # Fallback: If dataset is too sparse and lacks complete features
-        if n_complete < 2:
-            logger.debug(
-                "Insufficient complete features for LLS. "
-                "Falling back to median."
-            )
-            return df_log.apply(lambda x: x.fillna(x.median()), axis=1).fillna(
-                0.0
-            )
-
-        safe_k = min(n_neighbors, n_complete)
-
-        for i in range(arr_log.shape[0]):
-            row = arr_log[i]
-            missing_mask = np.isnan(row)
-
-            # Skip if no missing values
-            if not missing_mask.any():
-                continue
-
-            obs_mask = ~missing_mask
-            w_obs = row[obs_mask]
-
-            # Fallback: Need at least 3 points for stable linear regression
-            if obs_mask.sum() < 3:
-                res_arr[i, missing_mask] = (
-                    np.nanmedian(row) if obs_mask.sum() > 0 else 0.0
-                )
-                continue
-
-            # Vectorized Pearson correlation to find closest complete
-            # features
-            A_obs = complete_features[:, obs_mask]
-
-            w_mean = np.mean(w_obs)
-            A_mean = np.mean(A_obs, axis=1, keepdims=True)
-
-            w_centered = w_obs - w_mean
-            A_centered = A_obs - A_mean
-
-            cov = np.sum(A_centered * w_centered, axis=1)
-            var_w = np.sum(w_centered**2)
-            var_A = np.sum(A_centered**2, axis=1)
-
-            denom = np.sqrt(var_w * var_A)
-            corr = np.zeros_like(cov)
-            valid_corr = denom > 1e-9
-            # Use absolute correlation since negative correlation is also
-            # useful for regression
-            corr[valid_corr] = np.abs(cov[valid_corr] / denom[valid_corr])
-
-            # Select top K neighbors
-            top_k_idx = np.argsort(corr)[-safe_k:]
-
-            # Construct matrices for Least Squares estimation
-            # A_mat: neighbors' observed values (Shape: n_neighbors x
-            # n_observed)
-            A_mat = A_obs[top_k_idx]
-            # B_mat: neighbors' values at target's missing positions
-            B_mat = complete_features[top_k_idx][:, missing_mask]
-
-            # Solve linear system: A_mat.T * x = w_obs
-            try:
-                # Used for numerical stability over matrix inverse
-                x, _, _, _ = np.linalg.lstsq(A_mat.T, w_obs, rcond=None)
-
-                # Predict: x.T * B_mat
-                w_miss = x.T @ B_mat
-                # Retain the model prediction; stage output policy is separate.
-                res_arr[i, missing_mask] = w_miss
-            except np.linalg.LinAlgError:
-                # Fallback if matrix is singular or highly collinear
-                res_arr[i, missing_mask] = np.nanmedian(row)
-
-        return pd.DataFrame(res_arr, index=df_log.index, columns=df_log.columns)
+        """Fit LLS with complete references or a corrected iterative fit."""
+        return impute_lls(df_log, n_neighbors=n_neighbors)
 
     @staticmethod
     def impute_by_bpca(
@@ -524,7 +609,56 @@ class MissingValueImputer(DatasetProcessor):
         return pd.DataFrame(arr_imp, index=df_log.index, columns=df_log.columns)
 
     @staticmethod
+    def impute_by_rf(
+        df_log: pd.DataFrame,
+        n_estimators: int = 100,
+        max_iter: int = 10,
+        global_seed: int = DEFAULT_RANDOM_SEED,
+        n_jobs: int = 1,
+    ) -> pd.DataFrame:
+        """Use the numerical missForest loop and sklearn RF."""
+        return impute_rf(
+            df_log,
+            n_estimators=n_estimators,
+            max_iter=max_iter,
+            global_seed=global_seed,
+            n_jobs=n_jobs,
+        )
+
+    @staticmethod
     def impute_by_minprob(
+        df_log: pd.DataFrame,
+        global_seed: int = DEFAULT_RANDOM_SEED,
+    ) -> pd.DataFrame:
+        """Draw using imputeLCMD::impute.MinProb(q=.01, tune.sigma=1).
+
+        R and NumPy use different random number streams. The sample quantiles,
+        feature selection, sample SDs and pooled width follow the R routine.
+        """
+        result = df_log.copy()
+        feature_sds = (
+            df_log.loc[df_log.notna().mean(axis=1) > 0.5]
+            .std(axis=1, ddof=1)
+            .dropna()
+        )
+        if feature_sds.empty:
+            raise ImputationFitError(
+                "MinProb needs a sample SD from a feature observed in more "
+                "than half of the samples."
+            )
+        sigma = float(feature_sds.median())
+        centers = df_log.quantile(0.01, interpolation="linear")
+        rng = np.random.default_rng(global_seed)
+        for column, center in centers.items():
+            missing = df_log[column].isna()
+            if np.isfinite(center) and missing.any():
+                result.loc[missing, column] = rng.normal(
+                    center, sigma, int(missing.sum())
+                )
+        return result
+
+    @staticmethod
+    def impute_by_perseus(
         df_log: pd.DataFrame,
         global_seed: int = DEFAULT_RANDOM_SEED,
     ) -> pd.DataFrame:
@@ -558,62 +692,122 @@ class MissingValueImputer(DatasetProcessor):
 
         return res_df
 
+    def _record_rf_fit(self, fitted: pd.DataFrame) -> None:
+        """Keep per-fit RF support, convergence and provenance diagnostics."""
+        details = fitted.attrs.get("rf")
+        if details is None:
+            return
+        record = {
+            **details,
+            "phase": getattr(self, "_imputation_phase", "direct"),
+            "sample_roles": sorted(
+                set(
+                    fitted.columns.get_level_values(
+                        self.dataset.schema.sample_type
+                    )
+                )
+            ),
+            "batches": sorted(
+                set(
+                    map(
+                        str,
+                        fitted.columns.get_level_values(
+                            self.dataset.schema.batch
+                        ),
+                    )
+                )
+            ),
+        }
+        self.__dict__.setdefault("_rf_fit_records", []).append(record)
+        if details.get("implementation") == "python" and details.get(
+            "forest_fits", 0
+        ):
+            self.__dict__.setdefault("_implementation_provenance", []).append(
+                {
+                    **record,
+                    "function": (
+                        "pimqc.processing.imputation.rf.impute_numeric_rf"
+                    ),
+                    "input_transform": "log2(x + 1); zero treated as missing",
+                    "output_transform": "exp2(x) - 1",
+                    "implementation_identity": (
+                        "numeric missForest-style loop with sklearn RF"
+                    ),
+                }
+            )
+
+    def _reconstruction_blocks(self, columns):
+        return donor_blocks(
+            columns,
+            self.dataset.schema,
+            self.config["completion_qc_pool_column"],
+        )
+
     def _apply_isolated(
         self,
         df_slice: pd.DataFrame,
         imp_func: Callable[..., pd.DataFrame],
         **kwargs: object,
     ) -> pd.DataFrame:
-        """Executes imputation independently on QC and biological samples.
-
-        Prefer role-local evidence. If a role cannot fill a value, use a
-        pooled fallback and record the resulting cross-role fills explicitly.
+        """Fit corrected samples across batches within each analytical role and
+        QC pool.
         """
-        qc_cols = self.qc_data.columns.intersection(df_slice.columns)
-        sam_cols = self.actual_data.columns.intersection(df_slice.columns)
+        bpca = imp_func == self.impute_by_bpca or (
+            imp_func == self._impute_by_r and kwargs.get("method") == "BPCA"
+        )
 
-        res_dfs = []
-        global_fallback = None  # Lazy evaluation for edge cases
+        def fit_block(frame):
+            if not bpca:
+                return imp_func(frame, **kwargs)
+            # Wholly unobserved axes carry no model evidence. Restore them
+            # before the caller applies its selected delivery policy.
+            domain = frame.loc[
+                frame.notna().any(axis=1), frame.notna().any(axis=0)
+            ]
+            if domain.empty or not domain.isna().any().any():
+                return frame.copy()
+            fitted = imp_func(domain, **kwargs)
+            return fitted.reindex(index=frame.index, columns=frame.columns)
 
-        # Impute QC using strictly QC context
-        if not qc_cols.empty:
-            res_qc = imp_func(df_slice[qc_cols], **kwargs)
-            if res_qc.isna().any().any():
-                global_fallback = imp_func(df_slice, **kwargs)
-                self._record_isolation_fallback(
-                    "QC", res_qc, global_fallback[qc_cols]
-                )
-                res_qc = res_qc.combine_first(global_fallback[qc_cols])
-            res_dfs.append(res_qc)
-
-        # Impute Samples using strictly Sample context
-        if not sam_cols.empty:
-            res_sam = imp_func(df_slice[sam_cols], **kwargs)
-            if res_sam.isna().any().any():
-                if global_fallback is None:
-                    global_fallback = imp_func(df_slice, **kwargs)
-                self._record_isolation_fallback(
-                    "Sample", res_sam, global_fallback[sam_cols]
-                )
-                res_sam = res_sam.combine_first(global_fallback[sam_cols])
-            res_dfs.append(res_sam)
-
-        if not res_dfs:
-            return df_slice
-
-        # Reconstruct matrix ensuring original column order
-        return pd.concat(res_dfs, axis=1)[df_slice.columns]
-
-    def _record_isolation_fallback(
-        self, role: str, local: pd.DataFrame, pooled: pd.DataFrame
-    ) -> None:
-        """Record values filled using cross-role rather than local evidence."""
-        filled = int((local.isna() & pooled.notna()).sum().sum())
-        if filled:
-            records = self.__dict__.setdefault(
-                "_isolation_fallback_records", []
-            )
-            records.append({"role": role, "filled_values": filled})
+        result = df_slice.copy()
+        for role, pool, positions in self._reconstruction_blocks(
+            df_slice.columns
+        ):
+            block = df_slice.iloc[:, positions]
+            # Empty features have no training support and stay missing.
+            populated = block.loc[block.notna().any(axis=1)]
+            if not populated.empty and populated.isna().any().any():
+                try:
+                    fitted = fit_block(populated)
+                    self._record_rf_fit(fitted)
+                except RECOVERABLE_IMPUTATION_ERRORS as error:
+                    if not self._allow_partial_fit:
+                        raise
+                    self._block_fit_failures.append(
+                        {
+                            "batch": "all batches",
+                            "role": role,
+                            "qc_pool": pool,
+                            "reason": str(error),
+                        }
+                    )
+                    continue
+                eligible_predictions(fitted, populated, populated.isna())
+                result.loc[populated.index, populated.columns] = fitted
+                lls = fitted.attrs.get("lls")
+                if lls is not None:
+                    self.__dict__.setdefault("_lls_fit_records", []).append(
+                        {
+                            "batch": "all batches",
+                            "role": role,
+                            "qc_pool": pool,
+                            "phase": getattr(
+                                self, "_imputation_phase", "direct"
+                            ),
+                            **lls,
+                        }
+                    )
+        return result
 
     def _repair_output(
         self,
@@ -623,9 +817,9 @@ class MissingValueImputer(DatasetProcessor):
         target_mask: pd.DataFrame | None = None,
     ) -> tuple[pd.DataFrame, dict[str, Any]]:
         """Apply the same train-only positive-output policy in every phase."""
-        labels = training.columns.get_level_values(
-            self.dataset.schema.sample_type
-        ).to_numpy()
+        labels = np.arange(len(training.columns))
+        for _, _, positions in self._reconstruction_blocks(training.columns):
+            labels[positions] = positions[0]
         return repair_imputed_log_values(
             output,
             training,
@@ -641,12 +835,20 @@ class MissingValueImputer(DatasetProcessor):
     ) -> pd.DataFrame:
         """Run a raw algorithm without the production output policy."""
         key = IMPUTATION_METHODS.resolve(method).key
+        if key == "MEDIAN":
+            return role_median(
+                training,
+                self.dataset.schema,
+                minimum=1,
+                qc_pool_column=self.config["completion_qc_pool_column"],
+            )
         if self._method_implementation(key) == "r":
             return self._apply_isolated(
                 training, self._impute_by_r, method=key, global_seed=seed
             )
         methods = {
             "MINPROB": (self.impute_by_minprob, {"global_seed": seed}),
+            "PERSEUS": (self.impute_by_perseus, {"global_seed": seed}),
             "KNN": (
                 self.impute_by_knn,
                 {"n_neighbors": self.config.get("knn_neighbors", 5)},
@@ -663,12 +865,21 @@ class MissingValueImputer(DatasetProcessor):
                     "threshold": self.config.get("bpca_tol", 1e-4),
                 },
             ),
-            "QRILC": (self.impute_by_qrilc, {"global_seed": seed}),
-            "MEDIAN": (
-                lambda frame: frame.apply(
-                    lambda row: row.fillna(row.median()), axis=1
-                ),
-                {},
+            "RF": (
+                self.impute_by_rf,
+                {
+                    "n_estimators": self.config["rf_n_estimators"],
+                    "max_iter": self.config["rf_max_iter"],
+                    "global_seed": seed,
+                    "n_jobs": self.config["rf_n_jobs"],
+                },
+            ),
+            "QRILC": (
+                self.impute_by_qrilc,
+                {
+                    "global_seed": seed,
+                    "constant_extension": not self._allow_partial_fit,
+                },
             ),
         }
         function, kwargs = methods[key]
@@ -690,6 +901,81 @@ class MissingValueImputer(DatasetProcessor):
                 mask.loc[feature, :] = sample_ids.isin(samples)
         return mask & frame.isna()
 
+    def _fill_documented_censoring(
+        self, training, targets, method, fraction, seed
+    ):
+        """Fit the original batch/role block and commit only documented gaps."""
+        output = training.copy()
+        phase = getattr(self, "_imputation_phase", "final_mnar")
+        if phase == "evaluation_mar":
+            phase = "evaluation_mnar"
+        for (batch, role), positions in analytical_blocks(
+            training.columns, self.dataset.schema
+        ).items():
+            block = training.iloc[:, positions]
+            target = targets.iloc[:, positions]
+            if not target.to_numpy().any():
+                continue
+            record = {
+                "phase": phase,
+                "batch": str(batch),
+                "role": role,
+                "method": method,
+            }
+            # Unsupported features must not inflate a sample's censored
+            # fraction.
+            # Original R also requires at least one observation on every input
+            # axis.
+            fit = block.loc[block.notna().any(axis=1)]
+            try:
+                if method.upper() == "QRILC":
+                    fit = fit.loc[:, fit.notna().any(axis=0)]
+                    if (
+                        self._method_implementation(method, censoring=True)
+                        == "r"
+                    ):
+                        predicted = self._impute_by_r(
+                            fit, method="QRILC", global_seed=seed
+                        )
+                    else:
+                        predicted = self.impute_by_qrilc(
+                            fit,
+                            global_seed=seed,
+                            constant_extension=not self._allow_partial_fit,
+                        )
+                else:
+                    predicted = self.impute_by_constant(fit, fraction, method)
+                eligible_predictions(predicted, fit, fit.isna())
+                predicted = predicted.reindex(
+                    index=block.index, columns=block.columns
+                )
+                if self._allow_partial_fit:
+                    valid = eligible_predictions(predicted, block, target)
+                    domain = {
+                        "target_count": int(target.to_numpy().sum()),
+                        "predicted_count": int(valid.to_numpy().sum()),
+                    }
+                    target = valid
+                else:
+                    predicted, domain = self._repair_output(
+                        predicted, block, target_mask=target
+                    )
+            except RECOVERABLE_IMPUTATION_ERRORS as error:
+                if not self._allow_partial_fit:
+                    raise
+                self._numerical_domain_records.append(
+                    {
+                        **record,
+                        "reason": str(error),
+                        "target_count": int(target.to_numpy().sum()),
+                        "predicted_count": 0,
+                    }
+                )
+                continue
+            self._numerical_domain_records.append({**record, **domain})
+            output.loc[:, block.columns] = block.where(~target, predicted)
+        return output
+
     # =========================================================================
     # Evaluation Logic (Hybrid Masking & Stratified NRMSE)
     # =========================================================================
@@ -702,101 +988,92 @@ class MissingValueImputer(DatasetProcessor):
         global_seed: int = DEFAULT_RANDOM_SEED,
         batch_array: Optional[np.ndarray] = None,
     ) -> pd.DataFrame:
+        """Generate a batch-aware low-intensity stress mask for an analytical
+        matrix.
         """
-        Generate a low-intensity-weighted GMM reconstruction benchmark mask.
-
-        This stress test hides observed values for batch-wise evaluation;
-        it does not identify or simulate a proven MAR/MNAR mechanism.
-        """
-        from sklearn.mixture import GaussianMixture
-
-        rng = np.random.default_rng(global_seed)
-        shape = df_log.shape
-        mask_arr = np.zeros(shape, dtype=bool)
-
-        # Fallback to Global GMM if no batch metadata is provided
-        if batch_array is None or len(np.unique(batch_array)) <= 1:
-            valid_mask = ~df_log.isna().values
-            valid_data = df_log.values[valid_mask].reshape(-1, 1)
-            target_nas = int(valid_mask.sum() * mask_ratio)
-
-            if target_nas == 0 or len(valid_data) < 10:
-                return pd.DataFrame(
-                    False, index=df_log.index, columns=df_log.columns
-                )
-
-            gmm = GaussianMixture(n_components=2, random_state=global_seed)
-            gmm.fit(valid_data)
-            lower_cluster_idx = np.argmin(gmm.means_)
-
-            base_prob = gmm.predict_proba(valid_data)[:, lower_cluster_idx]
-            final_score = base_prob + rng.uniform(
-                0, noise_factor, size=base_prob.shape
-            )
-            cutoff_score = np.sort(final_score)[-target_nas]
-
-            mask_arr[valid_mask] = final_score >= cutoff_score
-            return pd.DataFrame(
-                mask_arr, index=df_log.index, columns=df_log.columns
-            )
-
-        # Advanced Logic: Batch-wise independent GMM masking
-        unique_batches = np.unique(batch_array)
-        for b in unique_batches:
-            b_cols_idx = np.where(batch_array == b)[0]
-            b_data = df_log.iloc[:, b_cols_idx].values
-
-            valid_mask_b = ~np.isnan(b_data)
-            valid_data_b = b_data[valid_mask_b].reshape(-1, 1)
-            target_nas_b = int(valid_mask_b.sum() * mask_ratio)
-
-            if target_nas_b == 0:
-                continue
-
-            # Defensive mechanism for extremely small batches
-            if len(valid_data_b) < 10:
-                if len(valid_data_b) > 0:
-                    cutoff_val = np.percentile(
-                        valid_data_b, (target_nas_b / len(valid_data_b)) * 100
-                    )
-                    b_mask = np.zeros_like(b_data, dtype=bool)
-                    b_mask[valid_mask_b] = valid_data_b.flatten() <= cutoff_val
-                    mask_arr[:, b_cols_idx] = b_mask
-                continue
-
-            try:
-                gmm = GaussianMixture(n_components=2, random_state=global_seed)
-                gmm.fit(valid_data_b)
-                lower_cluster_idx = np.argmin(gmm.means_)
-
-                base_prob = gmm.predict_proba(valid_data_b)[
-                    :, lower_cluster_idx
-                ]
-                final_score = base_prob + rng.uniform(
-                    0, noise_factor, size=base_prob.shape
-                )
-                cutoff_score = np.sort(final_score)[-target_nas_b]
-
-                b_mask = np.zeros_like(b_data, dtype=bool)
-                b_mask[valid_mask_b] = final_score >= cutoff_score
-                mask_arr[:, b_cols_idx] = b_mask
-            except Exception as e:
-                # Soft fallback to percentile truncation if GMM fails to
-                # converge on edge-case batches
-                logger.debug(
-                    f"GMM failed for batch {b}: {e}. "
-                    "Falling back to empirical percentile."
-                )
-                cutoff_val = np.percentile(
-                    valid_data_b, (target_nas_b / len(valid_data_b)) * 100
-                )
-                b_mask = np.zeros_like(b_data, dtype=bool)
-                b_mask[valid_mask_b] = valid_data_b.flatten() <= cutoff_val
-                mask_arr[:, b_cols_idx] = b_mask
-
-        return pd.DataFrame(
-            mask_arr, index=df_log.index, columns=df_log.columns
+        batches = (
+            np.repeat("all", df_log.shape[1])
+            if batch_array is None
+            else batch_array
         )
+        mask, _ = plan_reconstruction_mask(
+            df_log,
+            batches,
+            np.repeat("Subject", df_log.shape[1]),
+            mask_ratio,
+            global_seed,
+            "gmm_low_abundance",
+            noise_factor,
+        )
+        return mask
+
+    def _plan_evaluation_mask(
+        self,
+        frame,
+        ratio,
+        global_seed,
+        batch_array,
+        *,
+        record_cells=True,
+    ):
+        columns = frame.columns
+        batch_key = self.config.get("batch", "Batch")
+        if batch_array is None:
+            batch_array = columns.get_level_values(batch_key)
+        types = columns.get_level_values(
+            self.config.get("sample_type", "Sample Type")
+        )
+        labels = self.config.get("sample_dict", {})
+        roles = np.select(
+            [
+                types == labels.get("Actual sample", "Sample"),
+                types == labels.get("QC sample", "QC"),
+            ],
+            ["Subject", "QC"],
+            default="excluded",
+        )
+        seed = self.config.get("mask_seed")
+        group_field = self.dataset.schema.biological_group
+        groups = (
+            columns.get_level_values(group_field)
+            if self.config["imputation_policy"] != "legacy_routes"
+            and group_field in columns.names
+            else None
+        )
+        mask, summary = plan_reconstruction_mask(
+            frame,
+            batch_array,
+            roles,
+            ratio,
+            global_seed if seed is None else seed,
+            self.config["mask_strategy"],
+            subject_groups=groups,
+            min_train_observed=self.config["completion_min_observed"],
+            min_complete_references=self.config["lls_neighbors"],
+        )
+        summary["model_seed"] = int(global_seed)
+        self._mask_summary = summary
+        if not record_cells:
+            return mask
+        matrix = frame.to_numpy(dtype=float)
+        held_out = mask.to_numpy()
+        row, col = np.where(
+            (held_out | ~np.isfinite(matrix)) & (roles != "excluded")[None, :]
+        )
+        self._mask_entries = pd.DataFrame(
+            {
+                "feature": frame.index.take(row),
+                "sample": columns.get_level_values(
+                    self.dataset.schema.sample_id
+                ).take(col),
+                "batch": np.asarray(batch_array)[col],
+                "role": roles[col],
+                "status": np.where(
+                    held_out[row, col], "held_out", "input_missing"
+                ),
+            }
+        )
+        return mask
 
     @staticmethod
     def compute_stratified_nrmse(
@@ -811,13 +1088,43 @@ class MissingValueImputer(DatasetProcessor):
         ``lod_q`` quantile of those feature medians separates the low and high
         strata; it is an evaluation cutoff, not an analytical detection limit.
         """
-        feat_meds = df_true.median(axis=1).fillna(0)
+        frames = (df_true, df_imp, mask_df)
+        if not all(isinstance(frame, pd.DataFrame) for frame in frames):
+            raise TypeError(
+                "df_true, df_imp, and mask_df must be pandas DataFrames."
+            )
+        if df_true.shape != df_imp.shape or df_true.shape != mask_df.shape:
+            raise ValueError(
+                "df_true, df_imp, and mask_df must have identical shapes."
+            )
+        if not df_true.index.equals(df_imp.index) or not df_true.index.equals(
+            mask_df.index
+        ):
+            raise ValueError(
+                "df_true, df_imp, and mask_df must have identical row indexes."
+            )
+        if not df_true.columns.equals(
+            df_imp.columns
+        ) or not df_true.columns.equals(mask_df.columns):
+            raise ValueError(
+                "df_true, df_imp, and mask_df must have identical column "
+                "indexes."
+            )
+        if not all(
+            pd.api.types.is_bool_dtype(dtype) for dtype in mask_df.dtypes
+        ):
+            raise TypeError("mask_df must contain boolean values.")
+        if mask_df.isna().to_numpy().any():
+            raise ValueError("mask_df must not contain missing values.")
+        feat_meds = df_true.median(axis=1)
         lod_val = feat_meds.quantile(lod_q)
 
-        t_all = df_true.values[mask_df.values]
-        p_all = df_imp.values[mask_df.values]
+        # Pandas gives a zero-column frame a float array even for bool masks.
+        held_out = mask_df.to_numpy(dtype=bool)
+        t_all = df_true.values[held_out]
+        p_all = df_imp.values[held_out]
         med_all = np.tile(feat_meds.values[:, None], (1, df_true.shape[1]))[
-            mask_df.values
+            held_out
         ]
 
         low_m, hi_m = (med_all <= lod_val), (med_all > lod_val)
@@ -872,6 +1179,157 @@ class MissingValueImputer(DatasetProcessor):
             else float("nan")
         )
 
+    def _prepare_masked_delivery(self, training, seed, validation_mask=None):
+        """Plan one shared completion route for an artificial holdout."""
+        schema = self.dataset.schema
+        raw = np.expm1(training * np.log(2.0))
+        metadata = self.dataset.feature_metadata.loc[training.index]
+        routes = self._missingness_labels().loc[training.index]
+        quality = (
+            normalize_route_labels(metadata["quality_route"])
+            if "quality_route" in metadata
+            else routes
+        )
+        routing = plan_cell_routing(
+            raw,
+            schema,
+            metadata,
+            quality,
+            routes,
+            self._correction_missing_mask(raw),
+            self.config["imputation_policy"],
+            self.config["censoring_evidence"],
+            self.config["mnar_method"],
+            qc_pool_column=self.config["completion_qc_pool_column"],
+        )
+        if validation_mask is not None:
+            held_out = (
+                validation_mask.reindex(
+                    index=raw.index,
+                    columns=raw.columns,
+                    fill_value=False,
+                )
+                & raw.isna()
+            )
+            routing.reconstruction |= held_out
+            routing.left_censored &= ~held_out
+            routing.retained_na &= ~held_out
+            if held_out.to_numpy().any():
+                samples = raw.columns.get_level_values(schema.sample_id)
+                rows = raw.index.get_indexer(routing.entries["feature"])
+                columns = samples.get_indexer(routing.entries["sample"])
+                validation_entries = held_out.to_numpy()[rows, columns]
+                routing.entries.loc[validation_entries, "origin"] = "validation"
+                routing.entries.loc[validation_entries, "action"] = (
+                    "reconstruction"
+                )
+                routing.entries.loc[validation_entries, "reason"] = (
+                    "masked_validation_target"
+                )
+                routing.entries.loc[validation_entries, "evidence_source"] = ""
+                routing.entries.loc[validation_entries, "method"] = ""
+            counts = routing.entries["action"].value_counts()
+            actions = ("reconstruction", "left_censored", "retained_na")
+            routing.summary["counts"] = {
+                action: int(counts.get(action, 0)) for action in actions
+            }
+            routing.summary["retained_target_na_count"] = int(
+                routing.summary["counts"]["retained_na"]
+            )
+            routing.summary["reconstruction_feature_count"] = int(
+                routing.reconstruction.any(axis=1).sum()
+            )
+            routing.summary["by_role"] = {
+                role: {
+                    action: int(
+                        (
+                            routing.entries.loc[
+                                routing.entries["role"].eq(role), "action"
+                            ]
+                            == action
+                        ).sum()
+                    )
+                    for action in actions
+                }
+                for role in ("QC", "Subject")
+            }
+            if "reason_counts" in routing.summary:
+                routing.summary["reason_counts"] = (
+                    routing.entries["reason"].value_counts().to_dict()
+                )
+        base = training
+        if routing.left_censored.to_numpy().any():
+            # These cells follow their documented censoring rule in every arm.
+            base = self._fill_documented_censoring(
+                training,
+                routing.left_censored,
+                self.config["mnar_method"],
+                self.config["mnar_fraction"],
+                seed,
+            )
+        return raw, routing, base
+
+    def _deliver_masked_candidate(self, proposed, training, mask, method, plan):
+        """Apply the production completion and exclusion rules before reading
+        any held-out truth.
+        """
+        raw, shared_routes, base = plan
+        routing = replace(
+            shared_routes,
+            entries=shared_routes.entries.copy(),
+            summary=dict(shared_routes.summary),
+        )
+        primary = eligible_predictions(
+            proposed, training, routing.reconstruction
+        )
+        censored = routing.left_censored & base.notna()
+        output = np.expm1(base.mask(primary, proposed) * np.log(2.0))
+        methods = pd.DataFrame("", index=raw.index, columns=raw.columns)
+        methods = methods.mask(primary, method).mask(
+            censored, self.config["mnar_method"]
+        )
+        final = complete_delivery(
+            raw,
+            output,
+            routing,
+            self.dataset.schema,
+            self.config["completion_min_observed"],
+            self.config["completion_qc_pool_column"],
+            methods,
+            method,
+            self.config["mnar_method"],
+            allow_empty=True,
+        )
+        delivered = (np.log1p(final) / np.log(2.0)).reindex(
+            index=training.index, columns=training.columns
+        )
+        # Preserve observed training values exactly on the log scale too.
+        retained = delivered.notna()
+        delivered = delivered.mask(retained & training.notna(), training)
+        valid = mask & retained
+        native = valid & (primary | censored)
+        h = mask.to_numpy(dtype=bool)
+        source = np.where(
+            native.to_numpy()[h],
+            "native",
+            np.where(valid.to_numpy()[h], "fallback", "unresolved"),
+        )
+        completion = routing.summary["completion"]
+        domain = {
+            "target_count": int(h.sum()),
+            "predicted_count": int(valid.to_numpy().sum()),
+            "native_count": int((source == "native").sum()),
+            "fallback_count": int((source == "fallback").sum()),
+            "unresolved_count": int((source == "unresolved").sum()),
+            "excluded_features": len(completion["excluded_features"]),
+            "excluded_samples": len(completion["excluded_samples"]),
+            "retained_features": len(final.index),
+            "retained_samples": len(final.columns),
+            "fallback_method": "Observed median or documented censoring bound",
+            "block_failures": list(getattr(self, "_block_fit_failures", [])),
+        }
+        return delivered, source, domain
+
     def _evaluate_imputation_candidate(
         self,
         df_log: pd.DataFrame,
@@ -888,12 +1346,8 @@ class MissingValueImputer(DatasetProcessor):
 
         mask = getattr(self, "_evaluation_mask", None)
         if mask is None:
-            mask = self.generate_gmm_noise_mask(
-                mar_data,
-                ratio,
-                noise_factor=1.5,
-                global_seed=global_seed,
-                batch_array=batch_array,
+            mask = self._plan_evaluation_mask(
+                mar_data, ratio, global_seed, batch_array
             )
 
         masked_df = mar_data.copy()
@@ -908,28 +1362,119 @@ class MissingValueImputer(DatasetProcessor):
         ):
             imp_res = self._low_value_reference_impute(masked_df)
         else:
-            imp_res = self._run_mar_method(masked_df, method, global_seed)
+            try:
+                imp_res = self._run_mar_method(masked_df, method, global_seed)
+            except RECOVERABLE_IMPUTATION_ERRORS as error:
+                if not self._candidate_complete_delivery:
+                    raise
+                self.__dict__.setdefault("_block_fit_failures", []).append(
+                    {"reason": str(error)}
+                )
+                imp_res = masked_df.copy()
         route_targets = getattr(self, "_evaluation_route_targets", None)
         target_mask = (
             masked_df.isna() if route_targets is None else mask | route_targets
         )
-        imp_res, domain = self._repair_output(
-            imp_res, masked_df, target_mask=target_mask
-        )
-        imp_res = imp_res.mask(masked_df.isna() & ~target_mask)
+        if self._candidate_complete_delivery:
+            plan = getattr(self, "_masked_delivery_plan", None)
+            if plan is None:
+                plan = self._prepare_masked_delivery(
+                    masked_df,
+                    global_seed,
+                    validation_mask=mask,
+                )
+            imp_res, source, domain = self._deliver_masked_candidate(
+                imp_res,
+                masked_df,
+                mask,
+                method,
+                plan,
+            )
+        else:
+            floor = imp_res.to_numpy()[mask.to_numpy()] <= 0
+            imp_res, domain = self._repair_output(
+                imp_res, masked_df, target_mask=target_mask
+            )
+            source = np.where(floor, "fallback", "native")
+            n = len(source)
+            domain.update(
+                target_count=n,
+                predicted_count=n,
+                native_count=int((source == "native").sum()),
+                fallback_count=int((source == "fallback").sum()),
+                unresolved_count=0,
+            )
+            imp_res = imp_res.mask(masked_df.isna() & ~target_mask)
         imp_res.attrs["is_logged"] = True
 
         eval_met, t_vals, p_vals = self.compute_stratified_nrmse(
             mar_data, imp_res, mask
         )
-        dist_metrics = su.calc_distribution_distance_metrics(t_vals, p_vals)
-        structure_metrics = structure_stats.calc_sample_structure_preservation(
-            raw_obj=mar_data,
-            transformed_obj=imp_res,
-            sample_cols=target_cols,
-            max_features=5000,
-            seed=global_seed,
+        if len(t_vals) < 2:
+            eval_met["reason"] = (
+                "Total NRMSE requires at least two held-out cells; obtained "
+                f"{len(t_vals)}."
+            )
+        elif not np.isfinite(eval_met["NRMSE_Total"]):
+            eval_met["reason"] = (
+                "Total NRMSE is undefined because the held-out truth range "
+                "is below 1e-9."
+            )
+        roles = self.config.get("sample_dict", {})
+        types = mar_data.columns.get_level_values(
+            self.config.get("sample_type", "Sample Type")
         )
+        subject_columns = mar_data.columns[
+            types == roles.get("Actual sample", "Sample")
+        ]
+        qc_columns = mar_data.columns[types == roles.get("QC sample", "QC")]
+        for role, cols in (("Subject", subject_columns), ("QC", qc_columns)):
+            role_metrics, _, _ = self.compute_stratified_nrmse(
+                mar_data[cols], imp_res[cols], mask[cols]
+            )
+            eval_met[f"Masked_{role}_Count"] = int(mask[cols].to_numpy().sum())
+            eval_met[f"Masked_{role}_NRMSE"] = role_metrics["NRMSE_Total"]
+        if self._candidate_complete_delivery:
+            # Keep the historical export field on the same full-mask
+            # denominator.
+            eval_met["Retained_NRMSE"] = eval_met["NRMSE_Total"]
+            eval_met["numerical_domain"] = domain
+            eval_met["prediction_source"] = source
+            eval_met["masked_count"] = domain["target_count"]
+            eval_met["implementation"] = self._method_implementation(method)
+            eval_met["implementation_provenance"] = list(
+                getattr(self, "_implementation_provenance", [])[
+                    provenance_start:
+                ]
+            )
+            if domain["predicted_count"] < domain["target_count"]:
+                eval_met["status"] = "unsupported_holdout"
+                eval_met["reason"] = (
+                    f"Final matrix retains {domain['predicted_count']}/"
+                    f"{domain['target_count']} held-out cells; "
+                    f"{domain['excluded_features']} features and "
+                    f"{domain['excluded_samples']} samples excluded."
+                )
+                return eval_met, t_vals, p_vals
+            kept_rows = imp_res.notna().any(axis=1)
+            kept_cols = imp_res.notna().any(axis=0)
+            mar_data = mar_data.loc[kept_rows, kept_cols]
+            imp_res = imp_res.loc[kept_rows, kept_cols]
+            subject_columns = subject_columns.intersection(
+                imp_res.columns, sort=False
+            )
+        dist_metrics = su.calc_distribution_distance_metrics(t_vals, p_vals)
+        structure_diagnostics = (
+            structure_stats.calc_sample_structure_diagnostics(
+                raw_obj=mar_data,
+                transformed_obj=imp_res,
+                sample_cols=subject_columns,
+                max_features=5000,
+                seed=global_seed,
+            )
+        )
+        structure_metrics = structure_diagnostics["metrics"]
+        eval_met["holdout_sample_structure"] = structure_diagnostics
         eval_met.update(
             {
                 "status": "ok",
@@ -940,6 +1485,7 @@ class MissingValueImputer(DatasetProcessor):
                     ]
                 ),
                 "numerical_domain": domain,
+                "prediction_source": source,
                 "masked_count": int(mask.to_numpy().sum()),
                 "JSD_Total": dist_metrics["jsd"],
                 "Wasserstein_Total": dist_metrics["wasserstein"],
@@ -966,15 +1512,17 @@ class MissingValueImputer(DatasetProcessor):
     def _score_imputation_candidates(
         cache: dict[str, tuple[dict[str, float], np.ndarray, np.ndarray]],
         reference_metrics: dict[str, float],
+        score_weights: Optional[Dict[str, float]] = None,
     ) -> pd.DataFrame:
         """Score R-route candidates against a half-global-min reference."""
         rows = []
         for method, (metrics, _, _) in cache.items():
-            if metrics.get("status", "ok") != "ok":
-                continue
             rows.append(
                 {
                     "method": method,
+                    "status": metrics.get("status", "ok"),
+                    "eligible_for_auto": metrics.get("eligible_for_auto", True),
+                    "ineligibility_reason": metrics.get("reason"),
                     "nrmse_total": metrics.get("NRMSE_Total"),
                     "nrmse_low": metrics.get("NRMSE_Low"),
                     "jsd_total": metrics.get("JSD_Total"),
@@ -991,18 +1539,18 @@ class MissingValueImputer(DatasetProcessor):
             return score_df
 
         ref_nrmse_total = reference_metrics.get("NRMSE_Total")
-        ref_nrmse_low = reference_metrics.get("NRMSE_Low")
+        # NRMSE_Low is retained in the candidate record for diagnostics, but
+        # it is deliberately excluded from the production AUTO score.  The
+        # low-abundance cutoff is an analysis convention. The default
+        # random mask samples within strata subject to training support.
+        # AUTO therefore uses one
+        # reconstruction endpoint, the common-cell NRMSE_Total.
         ref_jsd = reference_metrics.get("JSD_Total")
         ref_wasserstein = reference_metrics.get("Wasserstein_Normalized")
 
         score_df["nrmse_total_score"] = score_df["nrmse_total"].apply(
             lambda value: MissingValueImputer._reference_improvement_score(
                 ref_nrmse_total, value
-            )
-        )
-        score_df["nrmse_low_score"] = score_df["nrmse_low"].apply(
-            lambda value: MissingValueImputer._reference_improvement_score(
-                ref_nrmse_low, value
             )
         )
         score_df["jsd_score"] = score_df["jsd_total"].apply(
@@ -1020,7 +1568,14 @@ class MissingValueImputer(DatasetProcessor):
 
         reconstruction_scores = []
         distribution_scores = []
-        auto_scores = []
+        top_weights = (
+            score_weights
+            if score_weights is not None
+            else dict(IMPUTATION_WEIGHTS)
+        )
+        resolve_score_weights(
+            top_weights, ("reconstruction", "distribution", "sample_structure")
+        )
 
         def planned_mean(parts: list[tuple[object, float, bool]]) -> float:
             """Do not reward candidate-specific missing metric values."""
@@ -1036,7 +1591,6 @@ class MissingValueImputer(DatasetProcessor):
             return numerator / denominator
 
         active_total = np.isfinite(su.finite_or_nan(ref_nrmse_total))
-        active_low = np.isfinite(su.finite_or_nan(ref_nrmse_low))
         active_jsd = np.isfinite(su.finite_or_nan(ref_jsd))
         active_wd = np.isfinite(su.finite_or_nan(ref_wasserstein))
         active_structure = np.isfinite(
@@ -1044,10 +1598,7 @@ class MissingValueImputer(DatasetProcessor):
         )
         for row in score_df.itertuples():
             reconstruction_score = planned_mean(
-                [
-                    (row.nrmse_total_score, 0.70, active_total),
-                    (row.nrmse_low_score, 0.30, active_low),
-                ]
+                [(row.nrmse_total_score, 1.0, active_total)]
             )
             distribution_score = planned_mean(
                 [
@@ -1055,24 +1606,65 @@ class MissingValueImputer(DatasetProcessor):
                     (row.wasserstein_score, 0.50, active_wd),
                 ]
             )
-            auto_score = planned_mean(
-                [
-                    (reconstruction_score, 0.65, active_total or active_low),
-                    (distribution_score, 0.20, active_jsd or active_wd),
-                    (row.sample_structure_score, 0.15, active_structure),
-                ]
-            )
             reconstruction_scores.append(reconstruction_score)
             distribution_scores.append(distribution_score)
-            auto_scores.append(auto_score)
 
         score_df["reconstruction_score"] = reconstruction_scores
         score_df["distribution_preservation_score"] = distribution_scores
         score_df["sample_structure_score"] = pd.to_numeric(
             score_df["sample_structure_score"], errors="coerce"
         )
-        score_df["auto_score"] = auto_scores
-        return score_df
+        component_frame = score_df.rename(
+            columns={
+                "reconstruction_score": "reconstruction",
+                "distribution_preservation_score": "distribution",
+                "sample_structure_score": "sample_structure",
+            }
+        )
+        supported = {
+            "reconstruction": bool(active_total),
+            "distribution": bool(active_jsd or active_wd),
+            "sample_structure": bool(active_structure),
+        }
+        eligible = score_df["status"].eq("ok")
+        score_df["auto_score"] = weighted_component_scores(
+            component_frame,
+            top_weights,
+            supported_components=supported,
+        ).where(eligible)
+        if (
+            any(supported.values())
+            and eligible.any()
+            and score_df["auto_score"].isna().all()
+        ):
+            raise ValueError(
+                "No positive imputation weight applies to input-supported "
+                "metrics."
+            )
+        score_df.attrs["scorecard"] = build_scorecard(
+            component_frame,
+            stage="imputation",
+            profile="reconstruction_benchmark",
+            weights=top_weights,
+            supported_components=supported,
+            eligible_mask=eligible & score_df["eligible_for_auto"],
+            tie_breakers=(("nrmse_total", True), ("method", True)),
+            metadata={
+                "reference_metrics": {
+                    key: value
+                    for key, value in reference_metrics.items()
+                    if key != "holdout_sample_structure"
+                }
+            },
+        )
+        score_df.attrs["score_weight_provenance"] = score_weight_provenance(
+            score_weights,
+            ("reconstruction", "distribution", "sample_structure"),
+            defaults=dict(IMPUTATION_WEIGHTS),
+        )
+        # Keep failed evaluations in the audit snapshot, while the production
+        # candidate table retains its successful-evaluations-only contract.
+        return score_df.loc[eligible].copy()
 
     def _select_best_imputation_method(
         self,
@@ -1082,19 +1674,68 @@ class MissingValueImputer(DatasetProcessor):
         ratio: float = 0.05,
         global_seed: int = DEFAULT_RANDOM_SEED,
         batch_array: Optional[np.ndarray] = None,
+        *,
+        evaluation_mask: Optional[pd.DataFrame] = None,
+        require_eligible: bool = True,
+    ) -> tuple:
+        """Select a candidate and always clear transient evaluation state."""
+        try:
+            return self._select_best_imputation_method_impl(
+                df_log,
+                idx_mar,
+                target_cols,
+                ratio,
+                global_seed,
+                batch_array,
+                evaluation_mask=evaluation_mask,
+                require_eligible=require_eligible,
+            )
+        finally:
+            self._reset_evaluation_state()
+
+    def _select_best_imputation_method_impl(
+        self,
+        df_log: pd.DataFrame,
+        idx_mar: pd.Index,
+        target_cols: pd.Index,
+        ratio: float = 0.05,
+        global_seed: int = DEFAULT_RANDOM_SEED,
+        batch_array: Optional[np.ndarray] = None,
+        *,
+        evaluation_mask: Optional[pd.DataFrame] = None,
+        require_eligible: bool = True,
     ) -> tuple:
         """Select an R-route imputer from masked-reconstruction benchmarks."""
-        candidates = ["KNN", "MinProb", "QRILC", "Median", "LLS", "BPCA"]
+        candidates = self.config["auto_methods"]
+        candidates = [
+            name
+            for name in candidates
+            if IMPUTATION_METHODS.resolve(name).supports_auto
+        ]
         self._implementation_provenance = getattr(
             self, "_implementation_provenance", []
         )
         cache = {}
-        self._evaluation_mask = self.generate_gmm_noise_mask(
-            df_log.loc[idx_mar, target_cols],
-            ratio,
-            global_seed=global_seed,
-            batch_array=batch_array,
+        self._evaluation_mask = (
+            evaluation_mask
+            if evaluation_mask is not None
+            else self._plan_evaluation_mask(
+                df_log.loc[idx_mar, target_cols],
+                ratio,
+                global_seed,
+                batch_array,
+            )
         )
+        self._masked_delivery_plan = None
+        if self._candidate_complete_delivery:
+            hidden_training = df_log.loc[idx_mar, target_cols].mask(
+                self._evaluation_mask
+            )
+            self._masked_delivery_plan = self._prepare_masked_delivery(
+                hidden_training,
+                global_seed,
+                validation_mask=self._evaluation_mask,
+            )
         reference_metrics, _, _ = self._evaluate_imputation_candidate(
             df_log=df_log,
             idx_mar=idx_mar,
@@ -1105,9 +1746,15 @@ class MissingValueImputer(DatasetProcessor):
             batch_array=batch_array,
         )
 
+        fit_log = (
+            logger.debug
+            if getattr(self, "_imputation_phase", None) == "mask_sensitivity"
+            else logger.info
+        )
         for cand in candidates:
-            logger.info(f'Simulating "{cand}" on the R-route subset...')
+            fit_log(f'Simulating "{cand}" on the R-route subset...')
             provenance_start = len(self._implementation_provenance)
+            self._block_fit_failures = []
             try:
                 emet, tv, pv = self._evaluate_imputation_candidate(
                     df_log=df_log,
@@ -1118,8 +1765,16 @@ class MissingValueImputer(DatasetProcessor):
                     global_seed=global_seed,
                     batch_array=batch_array,
                 )
-            except Exception as error:
-                logger.warning(f"Imputation candidate {cand} failed: {error}")
+            except RECOVERABLE_IMPUTATION_ERRORS + (
+                RBackendUnavailable,
+            ) as error:
+                logger.warning(
+                    "Imputation candidate {} failed (mask {:.0%}, seed {}): {}",
+                    cand,
+                    ratio,
+                    self.config.get("mask_seed"),
+                    error,
+                )
                 emet = {
                     "status": "failed",
                     "reason": str(error),
@@ -1128,22 +1783,50 @@ class MissingValueImputer(DatasetProcessor):
                         self._implementation_provenance[provenance_start:]
                     ),
                 }
-                tv, pv = np.array([]), np.array([])
+                held_out = self._evaluation_mask.to_numpy()
+                tv = df_log.loc[idx_mar, target_cols].to_numpy()[held_out]
+                pv = np.full(len(tv), np.nan)
+                emet.update(
+                    masked_count=len(tv),
+                    numerical_domain={
+                        "target_count": len(tv),
+                        "predicted_count": 0,
+                        "native_count": 0,
+                        "fallback_count": 0,
+                        "unresolved_count": len(tv),
+                    },
+                    prediction_source=np.repeat("unresolved", len(tv)),
+                )
+            emet["benchmark_role"] = "production"
+            emet["eligible_for_auto"] = True
             cache[cand] = (emet, tv, pv)
         self._evaluation_mask = None
         self._evaluation_route_targets = None
+        self._masked_delivery_plan = None
 
-        score_df = self._score_imputation_candidates(cache, reference_metrics)
-        if score_df.empty:
-            raise ValueError("All AUTO imputation candidates failed.")
+        score_df = self._score_imputation_candidates(
+            cache,
+            reference_metrics,
+            score_weights=self.config.get("score_weights"),
+        )
+        self._imputation_scorecard = score_df.attrs.get("scorecard")
+        self._imputation_score_weight_provenance = score_df.attrs.get(
+            "score_weight_provenance",
+            score_weight_provenance(
+                self.config.get("score_weights"),
+                ("reconstruction", "distribution", "sample_structure"),
+                defaults=dict(IMPUTATION_WEIGHTS),
+            ),
+        )
         if not score_df.empty and score_df["auto_score"].notna().any():
             score_df = selection_utils.rank_candidates(
                 score_df,
                 score_column="auto_score",
                 tie_breakers=(("nrmse_total", True), ("method", True)),
             )
-            selected_method = str(score_df.iloc[0]["method"])
-            self._ranked_imputation_methods = score_df["method"].tolist()
+            self._ranked_imputation_methods = score_df.loc[
+                score_df["eligible_for_auto"], "method"
+            ].tolist()
             for row in score_df.itertuples():
                 metrics = cache[row.method][0]
                 metrics["Reconstruction_Score"] = su.finite_or_nan(
@@ -1177,17 +1860,23 @@ class MissingValueImputer(DatasetProcessor):
         else:
             # No input-supported evaluation metric: use a transparent stable
             # order, still requiring successful final numerical-domain checks.
-            order = ["Median", "KNN", "LLS", "BPCA", "MinProb", "QRILC"]
+            order = ["Median", "KNN", "LLS", "BPCA", "RF", "MinProb", "QRILC"]
             self._ranked_imputation_methods = [
                 method
                 for method in order
-                if cache[method][0].get("status", "ok") == "ok"
+                if method in cache
+                and cache[method][0].get("status", "ok") == "ok"
+                and cache[method][0]["eligible_for_auto"]
             ]
-            selected_method = self._ranked_imputation_methods[0]
             self.config["auto_evaluation_status"] = "input_unsupported"
 
+        if not self._ranked_imputation_methods:
+            if not require_eligible:
+                return None, cache
+            raise ValueError("All AUTO imputation candidates failed.")
+        selected_method = self._ranked_imputation_methods[0]
         best_score = cache[selected_method][0].get("Auto_Score", float("nan"))
-        logger.info(
+        fit_log(
             f"R-route algorithm selected: {selected_method} "
             f"(score={best_score:.3f})"
         )
@@ -1207,8 +1896,11 @@ class MissingValueImputer(DatasetProcessor):
         mnar_frac = self.config.get("mnar_fraction", 0.5)
 
         status = self.config.get("imputation_status", "Pending")
+        routing = getattr(self, "_cell_routing", None)
+        route_metrics = routing.summary if routing is not None else {}
+        needs_censoring = route_metrics.get("counts", {}).get("left_censored")
         if (
-            status == "Skipped"
+            not needs_censoring
             or mnar_frac is None
             or str(mnar_meth).upper() in {"QRILC", "NOT REQUIRED"}
         ):
@@ -1227,6 +1919,11 @@ class MissingValueImputer(DatasetProcessor):
             "nrmse_low",
             "nrmse_high",
             "nrmse_total",
+            "retained_nrmse",
+            "masked_qc_count",
+            "masked_subject_count",
+            "masked_qc_nrmse",
+            "masked_subject_nrmse",
             "jsd_total",
             "wasserstein_total",
             "wasserstein_normalized",
@@ -1244,11 +1941,14 @@ class MissingValueImputer(DatasetProcessor):
             metrics = metrics if isinstance(metrics, dict) else {}
             record = {
                 "method": method,
+                "holdout_diagnostics": metrics.get("holdout_diagnostics", {}),
                 "implementation": metrics.get("implementation", "python"),
                 "implementation_provenance": metrics.get(
                     "implementation_provenance", []
                 ),
                 "selected": method == selected_method,
+                "benchmark_role": metrics.get("benchmark_role", "production"),
+                "eligible_for_auto": metrics.get("eligible_for_auto", True),
                 "status": metrics.get("status", "ok"),
                 "reason": metrics.get("reason"),
                 "numerical_domain": metrics.get("numerical_domain", {}),
@@ -1280,6 +1980,7 @@ class MissingValueImputer(DatasetProcessor):
                 if (score := record.get("auto_score")) is not None
                 and np.isfinite(score)
                 and record["status"] == "ok"
+                and record["eligible_for_auto"]
             ),
             reverse=True,
         )
@@ -1289,51 +1990,91 @@ class MissingValueImputer(DatasetProcessor):
             else None
         )
 
-        if status == "Skipped":
-            idx_mar = pd.Index([])
-            idx_mnar = pd.Index([])
+        role_aware = self.config["imputation_policy"] != "legacy_routes"
+        metadata = self.dataset.feature_metadata
+        if role_aware and "quality_route" in metadata:
+            quality_routes = normalize_route_labels(metadata["quality_route"])
         else:
-            feature_metadata = self.dataset.feature_metadata
-            missingness = self._missingness_labels()
-            idx_mar = feature_metadata.index[
-                missingness == R_ROUTE
-            ].intersection(self.frame.index)
-            idx_mnar = feature_metadata.index[
-                missingness == S_ROUTE
-            ].intersection(self.frame.index)
+            quality_routes = self._missingness_labels()
+        quality_counts = (
+            quality_routes.value_counts()
+            if role_aware or status != "Skipped"
+            else {}
+        )
+        regular_count = int(quality_counts.get(R_ROUTE, 0))
+        rescue_count = int(quality_counts.get(S_ROUTE, 0))
 
         # Retrieve the unified QA metrics (JSD) from the data passport
         qa_metrics = self.config.get("imputation_qa_metrics", {})
+        censoring_backend = self._method_implementation(
+            mnar_meth, censoring=True
+        )
+        reconstruction_backend = self._method_implementation(selected_method)
+        if selected_method in {"Not required", "Unknown"}:
+            reconstruction_backend = (
+                censoring_backend
+                if needs_censoring
+                else self._method_implementation(requested_method)
+            )
+        replay_config = None
+        if selected_method in {
+            "KNN",
+            "Median",
+            "LLS",
+            "BPCA",
+            "MinProb",
+            "QRILC",
+            "Perseus",
+            "RF",
+        }:
+            replay_config = {
+                key: self.config[key]
+                for key in sorted(self._RUNTIME_CONFIG_KEYS)
+                if key in self.config and self.config[key] is not None
+            }
+            replay_config.update(
+                mar_method=selected_method,
+                r_route_implementation=reconstruction_backend,
+                s_route_implementation=censoring_backend,
+                candidate_completion_policy="complete"
+                if self._candidate_complete_delivery
+                else "retain",
+                global_seed=self.config.get("global_seed", DEFAULT_RANDOM_SEED),
+            )
 
         metrics = {
             "imputation_status": status,
+            "evaluation_mask": getattr(self, "_mask_summary", {}),
             "strategies": {
                 "s_route_method": (
-                    "Not required" if status == "Skipped" else mnar_meth
+                    mnar_meth if needs_censoring else "Not required"
                 ),
                 "s_route_fraction": reported_mnar_frac,
                 "mnar_method": (
-                    "Not required" if status == "Skipped" else mnar_meth
+                    mnar_meth if needs_censoring else "Not required"
                 ),
                 "mnar_fraction": reported_mnar_frac,
             },
             "selection": {
-                "route": R_ROUTE,
+                "route": "reconstruction" if role_aware else R_ROUTE,
                 "requested_implementation": self.config.get(
                     "implementation", "python"
                 ),
-                "implementation": (
-                    self._method_implementation(selected_method)
-                    if selected_method not in {"Not required", "Unknown"}
-                    else self.config.get("implementation", "python")
-                ),
-                "mnar_implementation": self._method_implementation(mnar_meth),
-                "s_route_implementation": self._method_implementation(
-                    mnar_meth
-                ),
+                "implementation": reconstruction_backend,
+                "mnar_implementation": censoring_backend,
+                "s_route_implementation": censoring_backend,
+                "candidate_completion_policy": "complete"
+                if self._candidate_complete_delivery
+                else "retain",
+                "delivery_policy": "complete"
+                if self._complete_delivery
+                else "retain",
+                "replay_config": replay_config,
                 "implementation_provenance": list(
                     getattr(self, "_implementation_provenance", [])
                 ),
+                "lls_fits": list(getattr(self, "_lls_fit_records", [])),
+                "rf_fits": list(getattr(self, "_rf_fit_records", [])),
                 "requested_method": requested_method,
                 "selected_method": selected_method,
                 "selected_label": selected_label,
@@ -1341,6 +2082,16 @@ class MissingValueImputer(DatasetProcessor):
                 "selected_score": selected_score,
                 "selection_margin": selection_margin,
                 "candidate_results": candidate_results,
+                "scorecard": getattr(self, "_imputation_scorecard", None),
+                "score_weight_provenance": getattr(
+                    self,
+                    "_imputation_score_weight_provenance",
+                    score_weight_provenance(
+                        self.config.get("score_weights"),
+                        ("reconstruction", "distribution", "sample_structure"),
+                        defaults=dict(IMPUTATION_WEIGHTS),
+                    ),
+                ),
                 "evaluation_status": self.config.get(
                     "auto_evaluation_status", "evaluated"
                 ),
@@ -1349,10 +2100,10 @@ class MissingValueImputer(DatasetProcessor):
                 ),
             },
             "feature_distribution": {
-                "r_route_count": len(idx_mar),
-                "s_route_count": len(idx_mnar),
-                "mar_count": len(idx_mar),
-                "mnar_count": len(idx_mnar),
+                "r_route_count": regular_count,
+                "s_route_count": rescue_count,
+                "mar_count": regular_count,
+                "mnar_count": rescue_count,
             },
             "qa_metrics": qa_metrics,
             "numerical_domain": list(
@@ -1361,14 +2112,9 @@ class MissingValueImputer(DatasetProcessor):
             "missingness_routing": {
                 "route_definitions": dict(ROUTE_DEFINITIONS),
                 "feature_labels_unchanged": True,
-                "correction_reconstruction_count": self.config.get(
-                    "correction_reconstruction_count", 0
-                ),
-                "correction_route": "R-route (reconstruction)",
+                "correction_route": "reconstruction when supported",
+                **route_metrics,
             },
-            "isolation_fallbacks": list(
-                getattr(self, "_isolation_fallback_records", [])
-            ),
             "skip_reason": self.config.get("imputation_skip_reason"),
         }
 
@@ -1378,16 +2124,90 @@ class MissingValueImputer(DatasetProcessor):
         """Read canonical operational routes, accepting legacy data labels."""
         return routes_from_metadata(self.dataset.feature_metadata)
 
-    def transform_imputation(self) -> StageResult[MetaboDataset]:
+    def _fit_retaining_missing(
+        self,
+        ranked,
+        cache,
+        is_auto,
+        training,
+        targets,
+        seed,
+        output,
+        current_evaluation,
+    ):
+        """Apply the historical whole-candidate numerical output policy."""
+        for candidate in ranked:
+            provenance_start = len(self._implementation_provenance)
+            try:
+                proposed = self._run_mar_method(training, candidate, seed)
+                proposed, domain = self._repair_output(
+                    proposed, training, target_mask=targets
+                )
+            except RECOVERABLE_IMPUTATION_ERRORS as error:
+                if not is_auto:
+                    raise
+                metrics = cache[candidate][0]
+                metrics.update(status="final_fit_failed", reason=str(error))
+                if self._imputation_scorecard is not None:
+                    for frozen in self._imputation_scorecard["candidates"]:
+                        if frozen["method"] == candidate:
+                            frozen["eligible"] = False
+                    self._imputation_scorecard["metadata"].setdefault(
+                        "final_fit_failures", {}
+                    )[candidate] = str(error)
+                metrics.setdefault("implementation_provenance", []).extend(
+                    self._implementation_provenance[provenance_start:]
+                )
+                logger.warning(
+                    "Final {} fit failed. Trying next candidate: {}",
+                    candidate,
+                    error,
+                )
+                continue
+            evaluation, truth, predictions = (
+                cache[candidate] if cache else current_evaluation
+            )
+            self._numerical_domain_records.append(
+                {"phase": "final_mar", "method": candidate, **domain}
+            )
+            if cache:
+                evaluation["final_numerical_domain"] = domain
+            evaluation.setdefault("implementation_provenance", []).extend(
+                self._implementation_provenance[provenance_start:]
+            )
+            previous = output.loc[training.index, training.columns]
+            output.loc[training.index, training.columns] = previous.where(
+                ~targets, proposed
+            )
+            return candidate, evaluation, truth, predictions
+        raise ValueError(
+            "All eligible AUTO imputation candidates failed final "
+            "output validation. Fixed S-route fills were not changed."
+        )
+
+    def transform_imputation(
+        self, *, evaluate: bool = True
+    ) -> StageResult[MetaboDataset]:
         """Perform imputation without writing files or rendering figures."""
-        self._isolation_fallback_records = []
         self._implementation_provenance = []
+        self._lls_fit_records = []
+        self._rf_fit_records = []
         self._numerical_domain_records = []
-        self._evaluation_mask = None
-        self._evaluation_route_targets = None
+        self._reset_evaluation_state()
         self._ranked_imputation_methods = []
+        self._block_fit_failures = []
+        self._imputation_scorecard = None
+        self._mask_summary = {}
+        self._mask_entries = pd.DataFrame()
         self._imputation_phase = "final_mnar"
         self._validate_implementation()
+        if (
+            not evaluate
+            and str(self.config.get("mar_method", "AUTO")).upper() == "AUTO"
+        ):
+            raise ValueError(
+                "Final-only imputation requires an explicit method"
+            )
         # =====================================================================
         # Parameter Extraction
         # =====================================================================
@@ -1405,11 +2225,33 @@ class MissingValueImputer(DatasetProcessor):
         _ratio = self.config.get("sim_mask_ratio", 0.05)
 
         _seed = self.config.get("global_seed", DEFAULT_RANDOM_SEED)
-        target_cols = self.frame.columns.difference(self.blank_data.columns)
+        schema = self.dataset.schema
+        types = self.frame.columns.get_level_values(schema.sample_type)
+        target_cols = self.frame.columns[
+            types.isin([schema.roles.actual, schema.roles.qc])
+        ]
         target_matrix = self.frame.loc[:, target_cols].replace(0, np.nan)
+        completion_qc_pool = self.config["completion_qc_pool_column"]
+        if self._complete_delivery and not len(target_cols):
+            raise ValueError(
+                "Complete imputation requires at least one QC or Subject "
+                "sample."
+            )
+        if (
+            completion_qc_pool is not None
+            and completion_qc_pool not in self.dataset.sample_metadata.columns
+        ):
+            raise ValueError(
+                "The imputation QC pool column must be present in sample "
+                "metadata."
+            )
         missingness = self._missingness_labels()
         routed_metadata = self.dataset.feature_metadata.copy(deep=True)
-        routed_metadata["imputation_route"] = missingness
+        if (
+            self.config["imputation_policy"] == "legacy_routes"
+            or "missingness_type" in routed_metadata
+        ):
+            routed_metadata["imputation_route"] = missingness
         observed = target_matrix.to_numpy(dtype=float)
         if np.isinf(observed).any() or (observed < 0).any():
             raise ValueError(
@@ -1418,6 +2260,44 @@ class MissingValueImputer(DatasetProcessor):
             )
         if self.dataset.context.is_logged or self.dataset.context.is_scaled:
             raise ValueError("Imputation requires unlogged, unscaled data.")
+        quality_routes = (
+            normalize_route_labels(routed_metadata["quality_route"])
+            if "quality_route" in routed_metadata
+            else missingness
+        )
+        routing = plan_cell_routing(
+            target_matrix,
+            schema,
+            routed_metadata,
+            quality_routes,
+            missingness,
+            self._correction_missing_mask(target_matrix),
+            self.config["imputation_policy"],
+            self.config["censoring_evidence"],
+            _mnar,
+            qc_pool_column=self.config["completion_qc_pool_column"],
+        )
+        self._cell_routing = routing
+        if self._complete_delivery:
+            routing.summary["completion"] = {
+                "policy": "complete",
+                "excluded_features": [],
+                "excluded_samples": [],
+                "original_gap_count": 0,
+                "delivery_counts": {},
+            }
+        if "correction_missing_samples" in routed_metadata:
+            unresolved = (
+                routing.entries.loc[
+                    routing.entries.origin.eq("correction")
+                    & routing.entries.action.eq("retained_na")
+                ]
+                .groupby("feature", sort=False)["sample"]
+                .agg(tuple)
+            )
+            routed_metadata["correction_missing_samples"] = [
+                unresolved.get(feature, ()) for feature in routed_metadata.index
+            ]
         context_updates = {
             "pipeline_stage": "Imputation",
             "extra_attrs": {
@@ -1467,6 +2347,7 @@ class MissingValueImputer(DatasetProcessor):
                     mar_feature_count=0,
                     has_candidate_cache=False,
                     skipped=True,
+                    route_entries=routing.entries,
                     plot_payload=None,
                 ),
             )
@@ -1482,35 +2363,46 @@ class MissingValueImputer(DatasetProcessor):
 
         mar_spec = IMPUTATION_METHODS.resolve(_mar)
         if mar_spec.key == "AUTO":
-            mar_info = (
-                f"Auto (Evaluating KNN={_knn_k}, LLS (K={_lls_k}), "
-                f"BPCA (PCs={_bpca_k}), MinProb, Median)"
-            )
+            candidates = self.config["auto_methods"]
+            mar_info = f"Auto ({', '.join(candidates)})"
         elif mar_spec.key == "KNN":
             mar_info = f"KNN (K={_knn_k})"
         elif mar_spec.key == "LLS":
             mar_info = f"LLS (K={_lls_k})"
         elif mar_spec.key == "BPCA":
             mar_info = f"BPCA (PCs={_bpca_k}, MaxIter={_bpca_max_iter})"
+        elif mar_spec.key == "RF":
+            mar_info = (
+                f"RF (trees={self.config['rf_n_estimators']}, "
+                f"MaxIter={self.config['rf_max_iter']})"
+            )
         else:
             mar_info = f"{_mar}"
 
         logger.info(
-            f"Hybrid Imputation Engine Initialized. "
-            f"R-route: {mar_info} | S-route: {mnar_info} | Sim_Mask: {_ratio}"
+            "Imputation policy {}: {} reconstruction targets ({}), {} "
+            "left-censored "
+            "targets ({}), {} retained NA. Evaluation mask: {} at {:.1%}.",
+            self.config["imputation_policy"],
+            routing.summary["counts"]["reconstruction"],
+            mar_info,
+            routing.summary["counts"]["left_censored"],
+            mnar_info,
+            routing.summary["counts"]["retained_na"],
+            self.config["mask_strategy"],
+            _ratio,
         )
 
         df_log = np.log1p(
             self.frame.astype(float).replace({0: np.nan})
         ) / np.log(2.0)
         training_log = df_log.copy(deep=True)
-        correction_missing = self._correction_missing_mask(training_log)
-        mnar_targets = training_log.isna() & ~correction_missing
-        mnar_targets.loc[missingness != S_ROUTE, :] = False
-        mar_targets = training_log.isna() & ~mnar_targets
-        self.config["correction_reconstruction_count"] = int(
-            correction_missing.loc[:, target_cols].to_numpy().sum()
+        delivered_methods = pd.DataFrame(
+            "", index=df_log.index, columns=target_cols
         )
+        mnar_targets = routing.left_censored
+        mar_targets = routing.reconstruction
+        role_aware = self.config["imputation_policy"] != "legacy_routes"
 
         # =====================================================================
         # S-route: Localized LOD Imputation or QRILC
@@ -1520,7 +2412,20 @@ class MissingValueImputer(DatasetProcessor):
             df_log.index
         )
 
-        if mnar_targets.loc[idx_mnar, target_cols].to_numpy().any():
+        if role_aware:
+            if mnar_targets.to_numpy().any():
+                df_log.loc[:, target_cols] = self._fill_documented_censoring(
+                    training_log.loc[:, target_cols],
+                    mnar_targets,
+                    _mnar,
+                    _frac,
+                    _seed,
+                )
+                delivered_methods = delivered_methods.mask(
+                    mnar_targets & df_log.loc[:, target_cols].notna(),
+                    _mnar,
+                )
+        elif mnar_targets.loc[idx_mnar, target_cols].to_numpy().any():
             logger.info(
                 f"Applying {_mnar} to {len(idx_mnar)} S-route features."
             )
@@ -1529,7 +2434,7 @@ class MissingValueImputer(DatasetProcessor):
             # QRILC fits each sample's distribution across all features.
             # Keep original missingness; R-route fills are not evidence.
             qrilc_training = training_log.loc[:, target_cols]
-            if self.config.get("implementation", "python") == "r":
+            if self._method_implementation(_mnar, censoring=True) == "r":
                 mnar_imp = self._impute_by_r(
                     qrilc_training,
                     method="QRILC",
@@ -1568,101 +2473,177 @@ class MissingValueImputer(DatasetProcessor):
         # =====================================================================
         # R-route: Candidate Evaluation and Imputation
         # =====================================================================
-        idx_mar = feature_metadata.index[missingness == R_ROUTE].intersection(
-            df_log.index
-        )
-        idx_mar = idx_mar.union(
-            correction_missing.index[
-                correction_missing.loc[:, target_cols].any(axis=1)
-            ],
-            sort=False,
-        )
+        if role_aware:
+            # Complete, observed features can also act as predictors and
+            # benchmark ground truth.
+            observed_features = target_matrix.notna().any(axis=1)
+            fit_rows = (
+                df_log.index
+                if self._complete_delivery
+                else df_log.index[observed_features]
+            )
+            idx_mar = (
+                fit_rows if mar_targets.to_numpy().any() else df_log.index[:0]
+            )
+        else:
+            idx_mar = feature_metadata.index[
+                missingness == R_ROUTE
+            ].intersection(df_log.index)
+            idx_mar = idx_mar.union(
+                mar_targets.index[mar_targets.any(axis=1)], sort=False
+            )
         cache, eval_met, t_vals, p_vals = {}, {}, [], []
         is_auto = mar_spec.key == "AUTO"
 
         if len(idx_mar) > 0:
             self._imputation_phase = "evaluation_mar"
+            evaluation_rows = idx_mar
+            if role_aware:
+                evaluation_rows = (
+                    df_log.index
+                    if self._candidate_complete_delivery
+                    else df_log.index[observed_features]
+                )
             self._evaluation_route_targets = mar_targets.loc[
-                idx_mar, target_cols
+                evaluation_rows, target_cols
             ]
             if is_auto:
                 _mar, cache = self._select_best_imputation_method(
                     training_log,
-                    idx_mar,
+                    evaluation_rows,
                     target_cols,
                     _ratio,
                     _seed,
                     batch_array,
+                    **(
+                        {"require_eligible": False}
+                        if self._complete_delivery
+                        else {}
+                    ),
                 )
-                eval_met, t_vals, p_vals = cache[_mar]
-                mar_spec = IMPUTATION_METHODS.resolve(_mar)
+                if _mar is not None:
+                    eval_met, t_vals, p_vals = cache[_mar]
+                else:
+                    self.config["auto_evaluation_status"] = (
+                        "no_eligible_candidate"
+                    )
             else:
-                eval_met, t_vals, p_vals = self._evaluate_imputation_candidate(
-                    training_log,
-                    idx_mar,
-                    target_cols,
-                    _mar,
-                    _ratio,
-                    _seed,
-                    batch_array,
-                )
+                # Explicit methods may still fit even when optional artificial
+                # masking diagnostics fail. AUTO retains its strict exclusion.
+                try:
+                    if not evaluate:
+                        eval_met = {
+                            "status": "not_evaluated",
+                            "implementation": self._method_implementation(_mar),
+                            "eligible_for_auto": False,
+                            "benchmark_role": "explicit_only",
+                        }
+                        t_vals, p_vals = np.array([]), np.array([])
+                    else:
+                        eval_met, t_vals, p_vals = (
+                            self._evaluate_imputation_candidate(
+                                training_log,
+                                evaluation_rows,
+                                target_cols,
+                                _mar,
+                                _ratio,
+                                _seed,
+                                batch_array,
+                            )
+                        )
+                except RECOVERABLE_IMPUTATION_ERRORS as error:
+                    logger.warning(
+                        f"Fixed-method validation failed for {_mar}: {error};"
+                        " attempting final fit."
+                    )
+                    eval_met = {
+                        "status": "evaluation_failed",
+                        "reason": str(error),
+                        "implementation": self._method_implementation(_mar),
+                        "Auto_Score": float("nan"),
+                    }
+                    t_vals, p_vals = np.array([]), np.array([])
+                    self._evaluation_mask = None
+                    self._evaluation_route_targets = None
 
-            self._isolation_fallback_records = []
             self._imputation_phase = "final_mar"
-            logger.info(f"Executing isolated '{_mar}' on R-route features.")
+            logger.info(
+                "Fitting {} on original observations for {} reconstruction "
+                "targets.",
+                _mar,
+                routing.summary["counts"]["reconstruction"],
+            )
             mar_slice = training_log.loc[idx_mar, target_cols]
             mar_mask = mar_targets.loc[idx_mar, target_cols]
             ranked = self._ranked_imputation_methods or [_mar]
-            for candidate in ranked if is_auto else [_mar]:
-                provenance_start = len(self._implementation_provenance)
-                try:
-                    mar_imp = self._run_mar_method(mar_slice, candidate, _seed)
-                    mar_imp, domain = self._repair_output(
-                        mar_imp, mar_slice, target_mask=mar_mask
+            primary_method = ranked[0] if ranked else None
+            if self._complete_delivery:
+                remaining = mar_mask.copy()
+                selected = _mar
+                if selected is not None:
+                    candidate = selected
+                    self._block_fit_failures = []
+                    provenance_start = len(self._implementation_provenance)
+                    try:
+                        proposed = self._run_mar_method(
+                            mar_slice, candidate, _seed
+                        )
+                        valid = eligible_predictions(
+                            proposed, mar_slice, remaining
+                        )
+                    except RECOVERABLE_IMPUTATION_ERRORS as error:
+                        valid = remaining & False
+                        self._block_fit_failures.append({"reason": str(error)})
+                    attempted = int(remaining.to_numpy().sum())
+                    contributed = int(valid.to_numpy().sum())
+                    domain = {
+                        "target_count": attempted,
+                        "predicted_count": contributed,
+                        "block_failures": self._block_fit_failures,
+                    }
+                    self._numerical_domain_records.append(
+                        {"phase": "final_mar", "method": candidate, **domain}
                     )
-                except Exception as error:
-                    if not is_auto:
-                        raise
-                    metrics = cache[candidate][0]
-                    metrics["status"] = "final_fit_failed"
-                    metrics["reason"] = str(error)
-                    metrics.setdefault("implementation_provenance", []).extend(
-                        self._implementation_provenance[provenance_start:]
-                    )
-                    logger.warning(
-                        f"Final {candidate} fit failed; trying next eligible "
-                        f"AUTO candidate: {error}"
-                    )
-                    continue
-                _mar = candidate
-                if cache:
-                    eval_met, t_vals, p_vals = cache[candidate]
-                self._numerical_domain_records.append(
-                    {"phase": "final_mar", "method": candidate, **domain}
-                )
-                if cache:
-                    cache[candidate][0]["final_numerical_domain"] = domain
-                eval_met.setdefault("implementation_provenance", []).extend(
-                    self._implementation_provenance[provenance_start:]
-                )
-                df_log.loc[idx_mar, target_cols] = df_log.loc[
-                    idx_mar, target_cols
-                ].where(~mar_mask, mar_imp)
-                break
+                    if candidate in cache:
+                        metrics = cache[candidate][0]
+                        metrics["final_numerical_domain"] = domain
+                        metrics.setdefault(
+                            "implementation_provenance", []
+                        ).extend(
+                            self._implementation_provenance[provenance_start:]
+                        )
+                    if contributed:
+                        existing = df_log.loc[idx_mar, target_cols]
+                        df_log.loc[idx_mar, target_cols] = existing.where(
+                            ~valid, proposed
+                        )
+                        methods = delivered_methods.loc[idx_mar, target_cols]
+                        delivered_methods.loc[idx_mar, target_cols] = (
+                            methods.mask(valid, candidate)
+                        )
+                _mar = selected or "No eligible primary method"
+                if selected in cache:
+                    eval_met, t_vals, p_vals = cache[selected]
             else:
-                raise ValueError(
-                    "All eligible AUTO imputation candidates failed final "
-                    "output validation. Fixed S-route fills were not changed."
+                _mar, eval_met, t_vals, p_vals = self._fit_retaining_missing(
+                    ranked if is_auto else [_mar],
+                    cache,
+                    is_auto,
+                    mar_slice,
+                    mar_mask,
+                    _seed,
+                    df_log,
+                    (eval_met, t_vals, p_vals),
                 )
 
         # =====================================================================
         # Matrix Reconstruction and Passport Update
         # =====================================================================
-        final_log = pd.concat(
-            [df_log[target_cols], df_log[self.blank_data.columns]], axis=1
-        )[self.frame.columns]
+        final_log = df_log
 
-        if final_log.loc[:, target_cols].isna().any().any():
+        if not self._complete_delivery and not final_log.loc[
+            :, target_cols
+        ].isna().equals(routing.retained_na):
             raise ValueError(
                 "Imputation could not fill all target values. Check feature "
                 "coverage and sample roles; no completed result was produced."
@@ -1672,8 +2653,30 @@ class MissingValueImputer(DatasetProcessor):
         # Preserve actual observations exactly, not a log/exp round trip.
         observed_mask = self.frame.notna() & self.frame.gt(0)
         res_val = res_val.where(~observed_mask, self.frame)
-        res_val.loc[:, self.blank_data.columns] = self.blank_data
-        target_values = res_val.loc[:, target_cols].to_numpy(dtype=float)
+        passthrough = self.frame.columns[~self.frame.columns.isin(target_cols)]
+        res_val.loc[:, passthrough] = self.frame.loc[:, passthrough]
+        if self._complete_delivery:
+            completed = complete_delivery(
+                target_matrix,
+                res_val,
+                routing,
+                schema,
+                self.config["completion_min_observed"],
+                completion_qc_pool,
+                delivered_methods,
+                primary_method if len(idx_mar) else None,
+                _mnar,
+            )
+            target_cols = completed.columns
+            output_cols = res_val.columns[
+                res_val.columns.isin(target_cols.union(passthrough))
+            ]
+            res_val = res_val.loc[completed.index, output_cols].copy()
+            res_val.loc[:, target_cols] = completed
+            target_values = completed.to_numpy(dtype=float)
+        else:
+            target_values = res_val.loc[:, target_cols].to_numpy(dtype=float)
+            target_values = target_values[~routing.retained_na.to_numpy()]
         if not np.isfinite(target_values).all() or (target_values <= 0).any():
             implementation = self.config.get("implementation", "python")
             raise ValueError(
@@ -1694,9 +2697,20 @@ class MissingValueImputer(DatasetProcessor):
         )
         if not len(idx_mar):
             eval_source = {}
+        diagnostics = {}
+        if not self._mask_entries.empty:
+            withheld = self._mask_entries.loc[
+                self._mask_entries.status.eq("held_out")
+            ]
+            diagnostics = final_holdout_diagnostics(
+                eval_source, withheld.feature, withheld["sample"]
+            )
         cand_mets = {}
         for m_name, (m_eval, _, _) in eval_source.items():
             cand_mets[m_name] = {
+                "holdout_diagnostics": diagnostics.get(m_name, {}),
+                "benchmark_role": m_eval.get("benchmark_role", "production"),
+                "eligible_for_auto": m_eval.get("eligible_for_auto", True),
                 "implementation": m_eval.get(
                     "implementation", self._method_implementation(m_name)
                 ),
@@ -1712,6 +2726,13 @@ class MissingValueImputer(DatasetProcessor):
                 "nrmse_low": m_eval.get("NRMSE_Low", float("nan")),
                 "nrmse_high": m_eval.get("NRMSE_High", float("nan")),
                 "nrmse_total": m_eval.get("NRMSE_Total", float("nan")),
+                "retained_nrmse": m_eval.get(
+                    "Retained_NRMSE", m_eval.get("NRMSE_Total")
+                ),
+                "masked_qc_count": m_eval.get("Masked_QC_Count"),
+                "masked_subject_count": m_eval.get("Masked_Subject_Count"),
+                "masked_qc_nrmse": m_eval.get("Masked_QC_NRMSE"),
+                "masked_subject_nrmse": m_eval.get("Masked_Subject_NRMSE"),
                 "jsd_total": m_eval.get("JSD_Total", float("nan")),
                 "wasserstein_total": m_eval.get(
                     "Wasserstein_Total", float("nan")
@@ -1744,7 +2765,9 @@ class MissingValueImputer(DatasetProcessor):
         self.config.update(
             {
                 "pipeline_stage": "Imputation",
-                "imputation_status": "Completed",
+                "imputation_status": "Partial"
+                if routing.summary["retained_target_na_count"]
+                else "Completed",
                 "imputation_skip_reason": None,
                 "selected_method": _mar,
                 "selected_label": display_mar_method,
@@ -1760,8 +2783,15 @@ class MissingValueImputer(DatasetProcessor):
         # Quality Metrics and Result Assembly
         # =====================================================================
         logger.info("Calculating imputation-related metrics...")
-        qa_metrics = self.calc_imp_quality_metrics(
-            raw_obj=self.frame, imp_obj=imputed_frame
+        comparable_raw = self.frame.loc[
+            imputed_frame.index, imputed_frame.columns
+        ]
+        qa_metrics = (
+            self.calc_imp_quality_metrics(
+                raw_obj=comparable_raw, imp_obj=imputed_frame
+            )
+            if evaluate
+            else {}
         )
         self.config["imputation_qa_metrics"] = qa_metrics
 
@@ -1777,6 +2807,20 @@ class MissingValueImputer(DatasetProcessor):
             else {}
         )
         selected_benchmark = benchmark_results.get(_mar)
+        routing.summary["fit_feature_count"] = len(idx_mar)
+        if not self._mask_entries.empty:
+            routing.summary["masked_feature_count"] = int(
+                self._mask_entries.loc[
+                    self._mask_entries.status.eq("held_out"), "feature"
+                ].nunique()
+            )
+        routing.entries["method"] = routing.entries["action"].map(
+            {
+                "reconstruction": display_mar_method,
+                "left_censored": _mnar,
+                "retained_na": "Not applied",
+            }
+        )
         self.config["imputation_benchmark_available"] = bool(
             selected_benchmark is not None
             and selected_benchmark[0].get("status", "ok") == "ok"
@@ -1792,23 +2836,109 @@ class MissingValueImputer(DatasetProcessor):
                 selected_label=display_mar_method,
                 requested_method=requested_mar,
                 is_auto=is_auto,
-                mar_feature_count=len(idx_mar),
+                mar_feature_count=(
+                    routing.summary["reconstruction_feature_count"]
+                    if role_aware
+                    else len(idx_mar)
+                ),
                 has_candidate_cache=bool(cache),
                 skipped=False,
+                mask_entries=self._mask_entries,
+                route_entries=routing.entries,
                 plot_payload=ImputationPlotPayload(
-                    raw_data=snapshot_dataset(self.dataset),
+                    scorecard=self._imputation_scorecard or {},
+                    missingness_routing=routing.summary,
+                    evaluation_mask=self._mask_summary,
+                    raw_data=snapshot_dataset(
+                        self.dataset.with_intensity(comparable_raw)
+                    ),
                     imputed_data=snapshot_dataset(imputed_dataset),
                     sample_structure=structure_stats.calc_sample_structure_diagnostics(
-                        raw_obj=self.frame,
+                        raw_obj=comparable_raw,
                         transformed_obj=imputed_frame,
                         seed=int(_seed),
                     ),
                     global_seed=int(
                         self.config.get("global_seed", DEFAULT_RANDOM_SEED)
                     ),
-                ),
+                )
+                if evaluate
+                else None,
             ),
         )
+
+    def fit_full(self) -> FullFitResult:
+        """Final explicit imputation with the production routing/completion
+        rules.
+
+        No artificial mask, accuracy evaluation, or plot diagnostics are run.
+        """
+        started = time.perf_counter()
+        result = self.transform_imputation(evaluate=False)
+        frame = result.data.annotated_frame()
+        seconds = time.perf_counter() - started
+        return FullFitResult(
+            frame,
+            seconds,
+            result.audit.selected_method,
+            result.audit.metrics["selection"]["implementation"],
+            {
+                "effective_config": dict(self.config),
+                "stage_audit": result.audit,
+                "provenance": list(self._implementation_provenance),
+                "rf_fits": list(self._rf_fit_records),
+                "timing_scope": (
+                    "required routing, final imputation and completion; no "
+                    "masking/scoring"
+                ),
+            },
+        )
+
+    @log_execution_time
+    def run_mask_sensitivity(
+        self,
+        result: StageResult[MetaboDataset],
+        output_dir: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate additional masks using the Step 04 inputs of this imputer.
+
+        Pass the result of this instance's latest run_imputation. The sweep
+        refits the candidates on each new shared mask and preserves the
+        production fit. Repeated calls on that result reuse its sweep.
+        output_dir is the Step 05 directory used by run_imputation.
+        """
+        from .sensitivity import export_mask_sensitivity, run_mask_sensitivity
+        from ...plotting.base import BasePlotter
+        from ...plotting.imputation.mask_sensitivity import (
+            save_mask_sensitivity,
+        )
+
+        audit = result.require_audit(ImputationAuditPayload)
+        routing = getattr(self, "_cell_routing", None)
+        if routing is None or routing.entries is not audit.route_entries:
+            raise ValueError(
+                "Pass the latest imputation result from this Step 04 imputer."
+            )
+        payload = result.mask_sensitivity
+        if payload is None:
+            payload = run_mask_sensitivity(self, result)
+            result.mask_sensitivity = payload
+        if output_dir is not None:
+            directory = Path(output_dir)
+            artifacts = payload.get("artifacts", {})
+            target = (directory / "Mask_Sensitivity").resolve()
+            if not {"dashboard_svg", "dashboard_pdf"}.issubset(
+                artifacts
+            ) or not all(
+                Path(path).is_file() and Path(path).parent == target
+                for path in artifacts.values()
+            ):
+                export_mask_sensitivity(payload, directory)
+                save_mask_sensitivity(payload, directory)
+            BasePlotter.preview_saved_dashboard(
+                payload["artifacts"]["dashboard_svg"]
+            )
+        return payload
 
     @log_execution_time
     def run_imputation(
@@ -1834,5 +2964,9 @@ class MissingValueImputer(DatasetProcessor):
             allowed_override_keys=self._RUNTIME_CONFIG_KEYS,
         )
         result = runner.run()
+        if runtime_overrides.get(
+            "mask_sensitivity", self._mask_requested_at_construction
+        ):
+            self.run_mask_sensitivity(result, output_dir=output_dir)
         logger.success("Missing value imputation completed successfully.")
         return result

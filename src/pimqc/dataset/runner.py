@@ -16,9 +16,7 @@ from .builder import (
 )
 
 
-class DatasetBuildStageRunner(
-    StageRunner[MetaboDatasetBuilder, MetaboDataset]
-):
+class DatasetBuildStageRunner(StageRunner[MetaboDatasetBuilder, MetaboDataset]):
     """Compute the dataset audit before creating optional artifacts."""
 
     def compute(self) -> StageResult[MetaboDataset]:

@@ -18,8 +18,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from ..r_backend import RBackendError, run_r_function
-from .qc_validation import assign_qc_folds
+from ..r_backend import run_r_function
+from .execution import execute_oof_folds
 from .serrf_r_missing import (
     NA_SAFE_SUBSCRIPTS,
     RUNTIME_FIXES,
@@ -30,8 +30,8 @@ from .serrf_r_missing import (
 _VALIDATE_SOURCE = """
 function(mat, params) {
     old_threads <- Sys.getenv("R_RANGER_NUM_THREADS", unset=NA_character_)
-    old_options <- options(ranger.num.threads=1L)
-    Sys.setenv(R_RANGER_NUM_THREADS="1")
+    old_options <- options(ranger.num.threads=as.integer(params$n_jobs))
+    Sys.setenv(R_RANGER_NUM_THREADS=as.character(params$n_jobs))
     on.exit({
         options(old_options)
         if (is.na(old_threads)) Sys.unsetenv("R_RANGER_NUM_THREADS")
@@ -50,7 +50,8 @@ function(mat, params) {
     env$incProgress <- function(...) invisible(NULL)
     env$ranger <- function(...) {
         state <- parent.frame()
-        model <- ranger::ranger(...)
+        model <- ranger::ranger(..., num.trees=as.integer(params$n_estimators),
+                                num.threads=as.integer(params$n_jobs))
         selected <- state$sel_var[!state$train_NA_index]
         selected <- selected[state$good_column]
         qc <- state$train.index_current_batch == "qc"
@@ -140,121 +141,181 @@ def validate_serrf_qcs(
     cv_folds: int,
     random_state: int,
     cv_strategy: str = "random",
+    fold_ids: np.ndarray | None = None,
 ) -> tuple[pd.DataFrame, dict[str, Any], list[dict[str, Any]]]:
     """Refit the seed/index-adapted R kernel, retaining failed-fold evidence."""
-    folds = assign_qc_folds(
-        batches, qc, cv_folds, random_state,
-        strategy=cv_strategy, order_array=parameters.get("order"),
+    folds = (
+        np.full(len(qc), -1, dtype=int)
+        if fold_ids is None
+        else np.asarray(fold_ids)
     )
+    if folds.shape != qc.shape or folds.dtype.kind not in "iu":
+        raise ValueError("SERRF R fold_ids must be aligned integers.")
+    if not np.any(folds >= 0):
+        return None
     oof = full.mask(data.isna())
     oof.loc[:, qc] = np.nan
-    code = _VALIDATE_SOURCE.replace(
-        "__EXTRACT_FUNCTION__", extractor
-    ).replace("__SOURCE_TEXT__", json.dumps(source, ensure_ascii=True)).replace(
-        "__NA_SAFE_SUBSCRIPTS__", NA_SAFE_SUBSCRIPTS
+    code = (
+        _VALIDATE_SOURCE.replace("__EXTRACT_FUNCTION__", extractor)
+        .replace("__SOURCE_TEXT__", json.dumps(source, ensure_ascii=True))
+        .replace("__NA_SAFE_SUBSCRIPTS__", NA_SAFE_SUBSCRIPTS)
     )
     fold_records: list[dict[str, Any]] = []
     provenance_records: list[dict[str, Any]] = []
     values = data.to_numpy(dtype=float)
-    for fold in range(int(folds.max()) + 1):
+    execution = {}
+    records = {}
+
+    def record_factory(fold):
+        record = {
+            "fold": fold,
+            "training_qc_indices": np.flatnonzero(
+                qc & (folds != fold)
+            ).tolist(),
+            "held_out_qc_indices": np.flatnonzero(
+                qc & (folds == fold)
+            ).tolist(),
+        }
+        records[fold] = record
+        return record
+
+    def predict_fold(fold):
         held_out = qc & (folds == fold)
         training = qc & ~held_out
-        record: dict[str, Any] = {
-            "fold": fold,
-            "training_qc_indices": np.flatnonzero(training).tolist(),
-            "held_out_qc_indices": np.flatnonzero(held_out).tolist(),
-        }
-        try:
-            supported, support = supported_serrf_features(
-                data, batches, training | ~qc,
-                parameters["n_correlated_features"],
-            )
-            record.update(support)
-            for batch in pd.unique(batches):
-                subset = (batches == batch) & training
-                if subset.sum() < 2:
-                    raise ValueError(
-                        f"Batch {batch!r} has fewer than two training QCs."
-                    )
-                role_values = values[supported][:, subset]
-                positive_finite = (
-                    np.isfinite(role_values).all(axis=1)
-                    & (role_values > 0).all(axis=1)
+        record = records[fold]
+        supported, support = supported_serrf_features(
+            data,
+            batches,
+            training | ~qc,
+            parameters["n_correlated_features"],
+        )
+        record.update(support)
+        prediction = pd.DataFrame(
+            np.nan, index=data.index, columns=data.columns
+        )
+        labels = pd.unique(batches)
+        support_masks = np.asarray(
+            [
+                np.sum(
+                    np.isfinite(values[:, training & (batches == b)])
+                    & (values[:, training & (batches == b)] > 0),
+                    axis=1,
                 )
-                if (positive_finite & (np.std(role_values, axis=1) == 0)).any():
-                    raise ValueError(
-                        f"Batch {batch!r} has constant training QC features."
-                    )
-            prediction, provenance = run_r_function(
-                data.loc[supported],
+                >= 4
+                for b in labels
+            ]
+        ).T
+        groups = {}
+        for feature in np.flatnonzero(supported):
+            groups.setdefault(tuple(support_masks[feature]), []).append(feature)
+        group_provenance = []
+        for mask, features in groups.items():
+            eligible_batches = labels[np.asarray(mask, dtype=bool)]
+            active = np.isin(batches, eligible_batches)
+            if not active.any():
+                continue
+            observed_training = training & active
+            local_data = data.loc[supported, active]
+            local_qc = qc[active]
+            local_train = observed_training[active]
+            local_test = held_out[active]
+            if not local_test.any():
+                continue
+            params = {
+                **parameters,
+                "qc": local_qc.tolist(),
+                "batch": batches[active].astype(str).tolist(),
+                "order": np.asarray(
+                    parameters.get("order", np.arange(len(qc)))
+                )[active].tolist(),
+                "original_model_seed": 1,
+                "effective_model_seed": random_state,
+                "n_jobs": parameters.get("n_jobs", 1),
+                "n_estimators": parameters.get("n_estimators", 500),
+                "model_seed_policy": "explicit source-mode forest seed",
+                "training_qc": local_train.tolist(),
+                "held_out_qc": local_test.tolist(),
+                "validation_fold": fold,
+            }
+            result, provenance = run_r_function(
+                local_data,
                 method="SERRF",
                 package="ranger",
                 function="pi-metaboqc::serrfR held-out QC adapter",
                 code=code,
-                parameters={
-                    **parameters,
-                    "original_model_seed": 1,
-                    "effective_model_seed": random_state,
-                    "model_seed_policy": "runtime AST adaptation to random_state",
-                    "training_qc": training.tolist(),
-                    "held_out_qc": held_out.tolist(),
-                    "validation_fold": fold,
-                },
+                parameters=params,
                 seed=random_state,
                 allow_all_missing_input=True,
                 defer_output_domain=True,
                 transforms=(
-                    "source-adapted serrfR fit on training QCs and real Samples",
-                    "per-forest set.seed(1) adapted in memory to random_state",
-                    "NA-safe runtime subscripts; unsupported features omitted",
-                    "held-out QCs excluded from all fit/alignment inputs",
-                    "ranger model prediction with training QC scales",
-                    "QC alignment derived only from fitted training output",
-                    "invalid validation denominators remain missing",
-                    "missing held-out responses or predictors remain missing; "
+                    "source repairs within training QC and real Sample "
+                    "inputs; original support fixed",
+                    "held-out QC excluded from fit, internal repair, and "
+                    "alignment",
+                    "ranger model prediction with fitted QC scales and "
+                    "alignment",
+                    "missing held-out responses/predictors remain missing; "
                     "no validation repair",
                 ),
             )
-            prediction = prediction.reindex(index=data.index)
+            names = data.index[features]
+            columns = data.columns[active & held_out]
+            prediction.loc[names, columns] = result.loc[names, columns]
             provenance["input_support"] = support
             provenance["runtime_fixes"] = list(RUNTIME_FIXES)
-            held_out_prediction = prediction.loc[:, held_out].to_numpy().copy()
-            held_out_prediction[~np.isfinite(values[:, held_out])] = np.nan
-            oof.loc[:, held_out] = held_out_prediction
-            finite = np.isfinite(held_out_prediction)
-            eligible = (
-                np.isfinite(values[:, held_out]) & (values[:, held_out] > 0)
-            )
-            retained = finite & (held_out_prediction > 0) & eligible
-            record.update(
-                status=(
-                    "completed"
-                    if eligible.any() and retained.sum() == eligible.sum()
-                    else "degraded"
-                ),
-                finite_held_out_cells=int(finite.sum()),
-                total_held_out_cells=int(finite.size),
-                eligible_held_out_cells=int(eligible.sum()),
-                retained_eligible_cells=int(retained.sum()),
-            )
-            provenance_records.append(provenance)
-        except (RBackendError, ValueError) as exc:
-            record.update(status="failed", error=str(exc))
-        fold_records.append(record)
+            provenance["response_feature_ids"] = [str(value) for value in names]
+            provenance["training_qc_ids"] = [
+                str(value) for value in data.columns[observed_training]
+            ]
+            group_provenance.append(provenance)
+        held_prediction = prediction.loc[:, held_out].to_numpy().copy()
+        eligible = np.isfinite(values[:, held_out]) & (values[:, held_out] > 0)
+        held_prediction[~eligible] = np.nan
+        retained = (
+            np.isfinite(held_prediction) & (held_prediction > 0) & eligible
+        )
+        record.update(
+            status="completed"
+            if eligible.any() and retained.sum() == eligible.sum()
+            else "degraded",
+            finite_held_out_cells=int(np.isfinite(held_prediction).sum()),
+            total_held_out_cells=int(held_prediction.size),
+            eligible_held_out_cells=int(eligible.sum()),
+            retained_eligible_cells=int(retained.sum()),
+        )
+        provenance_records.extend(group_provenance)
+        return held_prediction
+
+    def accept_fold(fold, prediction):
+        oof.loc[:, qc & (folds == fold)] = prediction
+
+    fold_records = execute_oof_folds(
+        folds,
+        predict_fold,
+        accept_fold=accept_fold,
+        record_factory=record_factory,
+        diagnostics=execution,
+    )
+    for record in fold_records:
+        detail = records.get(record["fold_id"], {})
+        if record["status"] != "failed":
+            record.update(detail)
+        else:
+            record["error"] = record.get("reason", "OOF fold failed")
     held_out_values = oof.loc[:, qc].to_numpy(dtype=float)
     coverage = float(np.isfinite(held_out_values).sum()) / max(
         1, held_out_values.size
     )
     eligible = np.isfinite(values[:, qc]) & (values[:, qc] > 0)
-    retained = (
-        np.isfinite(held_out_values) & (held_out_values > 0) & eligible
-    )
+    retained = np.isfinite(held_out_values) & (held_out_values > 0) & eligible
     eligible_coverage = float(retained.sum()) / max(1, int(eligible.sum()))
     diagnostics = {
+        "execution": execution,
         "validation_backend": "pi-metaboqc R/ranger held-out-QC adapter",
         "cv_strategy": cv_strategy,
         "validation": (
-            "within-batch held-out QCs; seed/index-adapted R source refitted without "
+            "within-batch held-out QCs; seed/index-adapted R source refitted "
+            "without "
             "held-out QCs; training-only QC selection, scaling, response "
             "and alignment; biological cohort remains transductive"
         ),

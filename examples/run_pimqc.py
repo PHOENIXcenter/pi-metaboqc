@@ -7,20 +7,16 @@ This script provides a standardized command-line interface (CLI) to
 execute the full metabolomics quality control workflow in a non-interactive,
 headless terminal environment.
 
-Usage:
-    python run_pimqc.py [-m META] [-i INTENSITY] [-c CONFIG] [-o OUTDIR] [-q]
+Examples from the repository root:
 
-    # 1. Run with default demo data
-    python run_pimqc.py
+    python examples/run_pimqc.py --base-config \\
+        src/pimqc/resources/demo/pipeline_parameters.toml
+    python examples/run_pimqc.py -c study/config.toml -m study/meta.csv \\
+        -i study/intensity.csv -o study/results
+    python examples/run_pimqc.py -c study/config.toml -m study/meta.csv \\
+        -i study/intensity.csv --quiet
 
-    # 2. Run with custom clinical data
-    python run_pimqc.py -m /path/to/meta.csv \\
-                        -i /path/to/intensity.csv \\
-                        -c /path/to/config.toml \\
-                        -o /path/to/output_dir
-                        
-    # 3. Run in silent mode (For background processing)
-    python run_pimqc.py -q
+Add --weight-sensitivity or --mask-sensitivity to enable either experiment.
 """
 
 import argparse
@@ -28,7 +24,6 @@ import os
 import sys
 from importlib.resources import files
 
-import pandas as pd
 from loguru import logger
 
 # =============================================================================
@@ -44,11 +39,11 @@ mpl.use("Agg")
 
 # Import internal modules after backend initialization
 import pimqc
-from pimqc.io import load_pipeline_config
+from pimqc.io import load_pipeline_config, read_project_tables
 from pimqc.pipeline import run_pipeline
 
 
-def parse_arguments() -> argparse.Namespace:
+def parse_arguments(argv=None) -> argparse.Namespace:
     """
     Constructs and parses the command-line arguments for the CLI.
 
@@ -83,11 +78,24 @@ def parse_arguments() -> argparse.Namespace:
         help="Path to the intensity matrix CSV file.",
     )
     parser.add_argument(
-        "-c",
+        "--base-config",
         "--config",
+        "-c",
+        dest="config",
         type=str,
-        default=os.path.join(data_dir, "pipeline_parameters.toml"),
-        help="Path to the configuration TOML or JSON file.",
+        required=True,
+        help=(
+            "Path to the study's base TOML or standalone JSON. A base TOML "
+            "may name a relative advanced_config for method settings."
+        ),
+    )
+    parser.add_argument(
+        "--basic-only",
+        action="store_true",
+        help=(
+            "Use primary settings and package defaults for omitted method "
+            "parameters."
+        ),
     )
     parser.add_argument(
         "-o",
@@ -102,17 +110,54 @@ def parse_arguments() -> argparse.Namespace:
         action="store_true",
         help="Suppress progress and non-error console logs.",
     )
+    parser.add_argument(
+        "--weight-sensitivity",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Override the configured weight analysis switch. Re-rank fitted "
+            "AUTO scores for the configured stages and grid step."
+        ),
+    )
 
-    return parser.parse_args()
+    parser.add_argument(
+        "--mask-sensitivity",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Override the configured mask sweep switch. Refit candidates on "
+            "the configured masks."
+        ),
+    )
+
+    parser.add_argument(
+        "--n-jobs",
+        type=int,
+        default=None,
+        help="Override the correction and normalization CPU budgets.",
+    )
+    parser.add_argument(
+        "--checkpoint-dir",
+        type=str,
+        default=None,
+        help="Trusted local directory for atomic stage checkpoints.",
+    )
+    parser.add_argument(
+        "--resume",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Reuse checkpoints with matching inputs, settings and code.",
+    )
+    return parser.parse_args(argv)
 
 
-def main() -> None:
+def main(argv=None, *, raise_errors=False):
     """
     Main execution function orchestrating data ingestion and pipeline flow.
     """
     # 1. Parse command-line inputs before initializing optional runtime
     # diagnostics. Argument defaults point to the packaged demonstration data.
-    args = parse_arguments()
+    args = parse_arguments() if argv is None else parse_arguments(argv)
 
     # 2. Configure logging, progress reporting, and hardware checks. Report the
     # installed package version before loading data or running any stage.
@@ -145,19 +190,29 @@ def main() -> None:
     try:
         logger.info("Ingesting configuration and raw data matrices...")
 
-        params = load_pipeline_config(config_path=clean_config)
-
-        # Metadata describes sample identity, roles, batch, and injection order.
-        meta_df = pd.read_csv(clean_meta, header=[0])
-
-        # The intensity table uses feature identifiers as its row index.
-        int_df = pd.read_csv(clean_intensity, index_col=[0], header=[0])
+        params = load_pipeline_config(
+            config_path=clean_config, use_advanced=not args.basic_only
+        )
+        if getattr(args, "n_jobs", None) is not None:
+            for stage in ("SignalCorrector", "DataNormalizer"):
+                params[stage]["n_jobs"] = args.n_jobs
+        meta_df, int_df = read_project_tables(
+            clean_meta,
+            clean_intensity,
+            sample_name=params.get("Dataset", {}).get(
+                "sample_name", "Sample Name"
+            ),
+        )
 
     except FileNotFoundError as fnf_err:
+        if raise_errors:
+            raise
         logger.error(f"File not found: {fnf_err}")
 
         sys.exit(1)
     except Exception as e:
+        if raise_errors:
+            raise
         logger.error(f"Data ingestion failed: {e}")
         sys.exit(1)
 
@@ -172,18 +227,51 @@ def main() -> None:
         # Its PipelineResult retains the final MetaboDataset, every typed
         # StageResult/Audit, cross-stage QA metrics, and report metadata.
 
+        checkpoint_options = {}
+        if getattr(args, "checkpoint_dir", None) is not None:
+            checkpoint_options.update(
+                checkpoint_dir=args.checkpoint_dir, resume=args.resume
+            )
         pipeline_result = run_pipeline(
             meta_df=meta_df,
             int_df=int_df,
             params=params,
             output_dir=clean_outdir,
+            weight_sensitivity=getattr(args, "weight_sensitivity", None),
+            mask_sensitivity=getattr(args, "mask_sensitivity", None),
+            **checkpoint_options,
         )
+
+        for stage, sensitivity in getattr(
+            pipeline_result, "weight_sensitivity", {}
+        ).items():
+            logger.info(
+                f"{stage.capitalize()} weight sensitivity: "
+                f"{sensitivity.get('status', 'unknown')}"
+            )
+            artifacts = sensitivity.get("artifacts", {})
+            for key in ("dashboard_svg", "dashboard_pdf", "result"):
+                if artifacts.get(key):
+                    logger.info(f"   {key}: {artifacts[key]}")
+
+        mask_scan = getattr(pipeline_result, "mask_sensitivity", None)
+        if mask_scan is not None:
+            logger.info(
+                "Imputation mask sensitivity: {} scenarios",
+                len(mask_scan["scenarios"]),
+            )
+            for key, path in mask_scan["artifacts"].items():
+                logger.info("   {}: {}", key, path)
 
         if not pipeline_result.report_generated:
             logger.error(
                 "Scientific processing completed, but report export failed. "
                 f"Stage outputs remain available at {clean_outdir}."
             )
+            if raise_errors:
+                raise RuntimeError(
+                    "Scientific processing completed, but report export failed."
+                )
             sys.exit(2)
 
         logger.success("=" * 79)
@@ -191,7 +279,7 @@ def main() -> None:
             "Execution successful! Audit reports generated successfully."
         )
         logger.success(
-            "Final normalized matrix: "
+            "Final output matrix: "
             f"{pipeline_result.data.intensity.shape[0]} features x "
             f"{pipeline_result.data.intensity.shape[1]} samples."
         )
@@ -199,8 +287,12 @@ def main() -> None:
         logger.success("=" * 79)
 
     except Exception as e:
+        if raise_errors:
+            raise
         logger.error(f"Pipeline runtime exception: {e}")
         sys.exit(1)
+
+    return pipeline_result
 
 
 if __name__ == "__main__":

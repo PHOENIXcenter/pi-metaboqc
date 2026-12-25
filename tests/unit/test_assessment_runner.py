@@ -12,6 +12,7 @@ from pimqc.processing.assessment import (
     AssessmentStageRunner,
     QualityAssessor,
 )
+from tests.datasets import regression_dataset
 
 
 def _prepared_assessor() -> tuple[QualityAssessor, pd.DataFrame]:
@@ -183,6 +184,7 @@ def test_assessment_render_preserves_panel_and_dashboard_names(
 ) -> None:
     """Rendering retains the established report-facing artifact names."""
     assessor, _ = _prepared_assessor()
+    assessor.config["export_individual_panels"] = True
     runner = AssessmentStageRunner(assessor, output_dir=tmp_path)
     result = runner.compute()
     visualizer = Mock()
@@ -218,6 +220,26 @@ def test_assessment_render_preserves_panel_and_dashboard_names(
     )
 
 
+def test_default_assessment_exports_dashboard_and_clears_previous_panels(
+    tmp_path,
+):
+    """Export the current assessment dashboard and remove superseded panels."""
+    assessor, _ = _prepared_assessor()
+    old_legend = tmp_path / "PCA_Scatter_QC_Sample_Legend.svg"
+    old_legend.touch()
+    user_plot = tmp_path / "Custom_Legend.svg"
+    user_plot.touch()
+    with patch(
+        "pimqc.plotting.assessment.rendering.AssessmentPlotter"
+    ) as factory:
+        assessor.run_assessment(output_dir=tmp_path)
+    plotter = factory.return_value
+    plotter.save_and_close_fig.assert_not_called()
+    plotter.save_and_show_pw.assert_called_once()
+    assert not old_legend.exists()
+    assert user_plot.is_file()
+
+
 def test_empty_run_assessment_does_not_create_output_dir(
     tmp_path: Path,
 ) -> None:
@@ -239,3 +261,17 @@ def test_empty_run_assessment_does_not_create_output_dir(
     assert result.audit.metrics == {}
     assert assessor.config["corr_method"] == "Pearson"
     assert not output_dir.exists()
+
+
+def test_qa_context_update_preserves_scientific_settings():
+    """Updating a stage label must not reset configured QA choices."""
+    qa = QualityAssessor(
+        regression_dataset(),
+        corr_method="Pearson",
+        scaling_method="None",
+        is_outlier_threshold=2,
+    )
+    qa.run_assessment(context_updates={"pipeline_stage": "Review"})
+    assert qa.config["corr_method"] == "Pearson"
+    assert qa.config["scaling_method"] == "None"
+    assert qa.config["is_outlier_threshold"] == 2

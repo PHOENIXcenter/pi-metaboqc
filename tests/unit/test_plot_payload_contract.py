@@ -6,6 +6,7 @@ detached base-model snapshots rather than live stage processor instances.
 
 from dataclasses import fields
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -22,6 +23,7 @@ from pimqc.plotting.payloads import (
     snapshot_plot_value,
 )
 from pimqc.processing.filtering import FeatureFilter
+from pimqc.reporting import ReportInput
 
 
 def _minimal_dataset() -> MetaboDataset:
@@ -70,6 +72,7 @@ def test_plot_payload_field_surfaces_are_explicit() -> None:
         "missing_values_detected",
         "biological_groups_available",
         "skip_reason",
+        "global_mv_tolerance",
     )
     assert _field_names(CorrectionPlotPayload) == (
         "source_data",
@@ -84,6 +87,9 @@ def test_plot_payload_field_surfaces_are_explicit() -> None:
         "imputed_data",
         "global_seed",
         "sample_structure",
+        "evaluation_mask",
+        "missingness_routing",
+        "scorecard",
     )
     assert _field_names(NormalizationPlotPayload) == (
         "raw_data",
@@ -143,3 +149,13 @@ def test_plotter_rejects_raw_data_objects() -> None:
     """Prevent reintroduction of direct processor or dataframe consumption."""
     with pytest.raises(TypeError, match="DatasetPlotPayload"):
         DatasetPlotter(_minimal_dataset())
+
+
+def test_array_snapshots_are_detached_and_report_serializable():
+    """Nested arrays must not alias the live computation buffers."""
+    source = np.arange(6).reshape(2, 3)
+    snap = snapshot_plot_value({"array": source})
+    source[:] = -1
+    assert snap["array"][0, 0] == 0
+    report = ReportInput({}, {}, {"array": snap["array"]}, {})
+    assert report.to_dict()["metadata"]["array"] == [[0, 1, 2], [3, 4, 5]]

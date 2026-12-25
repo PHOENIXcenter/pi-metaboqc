@@ -118,6 +118,7 @@ class FilteringPlotPayload(PlotPayload):
     missing_values_detected: bool = True
     biological_groups_available: bool = False
     skip_reason: str | None = None
+    global_mv_tolerance: float | None = None
 
     payload_type: ClassVar[str] = "filtering_plot"
 
@@ -170,6 +171,10 @@ class ImputationPlotPayload(PlotPayload):
     imputed_data: MetaboDataset
     global_seed: int
     sample_structure: Mapping[str, Any] = field(default_factory=dict)
+    evaluation_mask: Mapping[str, Any] = field(default_factory=dict)
+    missingness_routing: Mapping[str, Any] = field(default_factory=dict)
+
+    scorecard: Mapping[str, Any] = field(default_factory=dict)
 
     payload_type: ClassVar[str] = "imputation_plot"
 

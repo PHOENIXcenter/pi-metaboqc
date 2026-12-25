@@ -9,7 +9,6 @@ outside training-QC support remain missing, including boundary-QC OOF values.
 
 from __future__ import annotations
 
-import importlib.metadata
 import warnings
 from typing import Any
 
@@ -17,18 +16,14 @@ import numpy as np
 import pandas as pd
 from joblib.externals.loky import ProcessPoolExecutor
 from scipy.optimize import minimize_scalar
-from skmisc.loess import loess
 
 from ...constants import DEFAULT_RANDOM_SEED
 from ..r_backend import run_r_function
-from .qc_validation import assign_qc_folds
+from .rloess_kernel import SVD_RCOND, LocalFit, fit_local, window
+from .execution import run_full_fit, execute_oof_folds, run_oof_validation
 
 
 _OPTIMIZE_TOL = np.finfo(float).eps ** 0.25
-
-
-class RLOESSNativeError(RuntimeError):
-    """A native-kernel error requiring disposal of its isolated process."""
 
 
 class RLOESSModel:
@@ -48,149 +43,113 @@ class RLOESSModel:
         self.span = span
         self.iterations = iterations
 
-    def _geometry(self, span: float) -> np.ndarray:
-        """Build all possible one-dimensional interpolation-node designs."""
-        neighbours = int(len(self.x_) * span)
-        if neighbours < 5:
-            raise ValueError("Quadratic LOESS needs five span neighbours.")
-        if neighbours not in self._designs:
-            unique = np.unique(self.x_)
-            width = np.ptp(unique)
-            padding = 0.005 * max(width, 1e-10 * np.max(np.abs(unique)) + 1e-30)
-            nodes = np.r_[
-                unique,
-                (unique[:-1] + unique[1:]) / 2,
-                unique[0] - padding,
-                unique[-1] + padding,
-            ]
-            delta = self.x_[None, :] - nodes[:, None]
-            radius = np.partition(np.abs(delta), neighbours - 1, axis=1)[
-                :, neighbours - 1
-            ]
-            if (radius <= 0).any():
-                raise ValueError("LOESS neighbourhood has zero order range.")
-            scaled = delta / radius[:, None]
-            distance = np.minimum(np.abs(scaled), 1.0)
-            tricube = (1 - distance**3) ** 3
-            design = np.stack([np.ones_like(scaled), scaled, scaled**2], axis=2)
-            self._designs[neighbours] = design * np.sqrt(tricube[:, :, None])
-        return self._designs[neighbours]
-
-    def _fit_span(self, span: float) -> tuple[Any, float]:
-        """Fit source symmetric iterations with a preflight for every fit.
-
-        scikit-misc can corrupt its heap when an internal symmetric iteration
-        reaches a singular design. Running the original bisquare iterations
-        explicitly permits rank checks before each native Gaussian fit.
-        """
-        design = self._geometry(span)
-        robust = np.ones(len(self.x_))
-        initial_trace = float("nan")
-        for iteration in range(self.iterations):
-            weighted = design * np.sqrt(robust[None, :, None])
-            singular = np.linalg.svd(weighted, compute_uv=False)
-            if np.any(singular[:, -1] <= 1e-10 * singular[:, 0]):
-                raise ValueError("LOESS weighted quadratic design is singular.")
-            try:
-                model = loess(
-                    self.x_,
-                    self.y_,
-                    weights=robust,
-                    span=span,
-                    degree=2,
-                    family="gaussian",
-                    normalize=True,
-                    surface="interpolate",
-                    statistics="approximate",
-                    trace_hat="exact",
-                    cell=0.2,
-                )
-                model.fit()
-            except ValueError as exc:
-                raise RLOESSNativeError(
-                    f"Native LOESS fit failed after design checks: {exc}"
-                ) from exc
-            fitted = np.asarray(model.outputs.fitted_values)
-            if not np.isfinite(fitted).all():
-                raise ValueError("LOESS produced nonfinite fitted values.")
-            if iteration == 0:
-                initial_trace = float(model.outputs.trace_hat)
-            # Exact lowesw rule: six times median absolute residual, with
-            # the source's 0.001/0.999 cutoffs and near-zero-MAD handling.
-            residual = np.abs(self.y_ - fitted)
-            cmad = 6 * np.median(residual)
-            if cmad < np.finfo(float).tiny:
-                robust = np.ones(len(self.x_))
-            else:
-                robust = np.where(
-                    residual > 0.999 * cmad,
-                    0.0,
-                    np.where(
-                        residual <= 0.001 * cmad,
-                        1.0,
-                        (1 - (residual / cmad) ** 2) ** 2,
-                    ),
-                )
-        if (
-            not np.isfinite(initial_trace)
-            or initial_trace >= len(self.x_) - 1e-8
-        ):
-            raise ValueError("LOESS has no residual degrees of freedom.")
-        return model, initial_trace
-
     def fit(self, x: np.ndarray, y: np.ndarray) -> RLOESSModel:
-        """Fit finite training QCs, rejecting nonestimable span candidates."""
+        """Choose a window on finite training QCs, then retain its surface."""
         valid = np.isfinite(x) & np.isfinite(y)
         self.x_ = np.asarray(x, dtype=float)[valid]
         self.y_ = np.asarray(y, dtype=float)[valid]
-        self._designs: dict[int, np.ndarray] = {}
-        if len(self.x_) < 5 or np.unique(self.x_).size < 4:
+        n = len(self.x_)
+        if n < 5 or np.unique(self.x_).size < 4:
             raise ValueError("rLOESS needs five QCs at four distinct orders.")
+        if self.iterations < 1 or not 0 < self.span <= 1:
+            raise ValueError("rLOESS needs 0 < span <= 1 and iterations >= 1.")
+        if self.span_selection == "gcv" and n < 6:
+            raise ValueError("GCV requires at least six training QCs.")
+
+        # The objective is constant for a given neighbourhood size and
+        # leaf capacity. Never share fits between features, batches or folds.
+        cache: dict[tuple[int, int], tuple[LocalFit, float] | None] = {}
+        penalty = np.finfo(float).max
 
         def objective(span: float) -> float:
-            try:
-                model, trace = self._fit_span(span)
-                residual = np.asarray(model.outputs.fitted_residuals)
-                n = len(self.x_)
-                sigma2 = np.sum(residual**2) / (n - 1)
-                return float(n * sigma2 / (n - trace) ** 2)
-            except ValueError:
-                return float("inf")
+            key = window(n, span)
+            if key not in cache:
+                cache[key] = None
+                if key[0] >= 3:
+                    try:
+                        fit = fit_local(self.x_, self.y_, *key, self.iterations)
+                    except (ValueError, np.linalg.LinAlgError):
+                        return penalty
+                    df = n - fit.trace
+                    if df != 0:
+                        cost = n * (fit.sse / (n - 1)) / df**2
+                        if np.isfinite(cost):
+                            cache[key] = fit, cost
+            trial = cache[key]
+            return penalty if trial is None else trial[1]
 
+        def supported(trial: tuple[LocalFit, float] | None) -> bool:
+            # The reference evaluates rank-deficient windows during search.
+            # A delivered fit additionally needs data at every final vertex.
+            return (
+                trial is not None
+                and trial[0].has_support
+                and trial[0].trace < n - 1e-8
+            )
+
+        self.restricted_search_ = False
         if self.span_selection == "gcv":
-            # scipy's bounded optimizer and R optimize use Brent's method;
-            # use R's default tolerance rather than scipy's default 1e-5.
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", RuntimeWarning)
+            # R optimize maps nonfinite costs to DBL_MAX. Small trial
+            # windows can affect the path even when they cannot be retained.
+            with np.errstate(over="ignore", invalid="ignore"):
                 result = minimize_scalar(
                     objective,
                     bounds=(0.05, 0.95),
                     method="bounded",
                     options={"xatol": _OPTIMIZE_TOL},
                 )
-            if not result.success or not np.isfinite(result.fun):
+            if not result.success:
                 raise ValueError("No estimable rLOESS GCV span was found.")
             self.span_ = float(result.x)
+            # For sparse folds the unrestricted optimum can be an
+            # interpolating trial or have fewer than five neighbours.
+            # Search the admissible interval on these training QCs only.
+            key = window(n, self.span_)
+            trial = cache.get(key)
+            if key[0] < 5 or not supported(trial):
+                self.restricted_search_ = True
+
+                def admissible(span: float) -> float:
+                    cost = objective(span)
+                    candidate = cache[window(n, span)]
+                    if not supported(candidate):
+                        return penalty
+                    return cost
+
+                with np.errstate(over="ignore", invalid="ignore"):
+                    result = minimize_scalar(
+                        admissible,
+                        bounds=(max(0.05, 5 / n), 0.95),
+                        method="bounded",
+                        options={"xatol": _OPTIMIZE_TOL},
+                    )
+                if not result.success or result.fun == penalty:
+                    raise ValueError("No admissible rLOESS GCV span was found.")
+                self.span_ = float(result.x)
         else:
             self.span_ = float(self.span)
-        self.model_, self.trace_hat_ = self._fit_span(self.span_)
-        self.gcv_ = objective(self.span_)
+        key = window(n, self.span_)
+        if key[0] < 5:
+            raise ValueError("Quadratic LOESS needs five span neighbours.")
+        objective(self.span_)
+        selected = cache[key]
+        if selected is None or not supported(selected):
+            raise ValueError(
+                "rLOESS requires final local support and residual degrees of "
+                "freedom."
+            )
+        self.model_, self.gcv_ = selected
+        self.trace_hat_ = self.model_.trace
+        self.neighbours_ = key[0]
         return self
 
     def predict(self, x: np.ndarray) -> np.ndarray:
-        """Predict on training support only; never extrapolate or clip."""
+        """Predict on training support only, without extrapolation."""
         targets = np.asarray(x, dtype=float)
         result = np.full(targets.shape, np.nan)
         supported = (targets >= self.x_.min()) & (targets <= self.x_.max())
         if supported.any():
-            try:
-                result[supported] = self.model_.predict(
-                    targets[supported]
-                ).values
-            except ValueError as exc:
-                raise RLOESSNativeError(
-                    f"Native LOESS prediction failed: {exc}"
-                ) from exc
+            result[supported] = self.model_.predict(targets[supported])
         return result
 
 
@@ -205,80 +164,57 @@ function(mat, params) {
             observed <- training[is.finite(mat[i, training])]
             x <- params$order[observed]
             y <- mat[i, observed]
-            if (length(y) < 5 || length(unique(x)) < 4) {
+            if (length(y) < 5 || length(unique(x)) < 4 ||
+                (params$span_selection == "gcv" && length(y) < 6)) {
                 warning(sprintf("feature %d, batch %s: insufficient QCs", i,b))
                 next
             }
             fit_span <- function(span) {
-                neighbours <- floor(length(y) * span)
-                if (neighbours < 5) stop("too few neighbours")
-                unique_x <- sort(unique(x))
-                width <- diff(range(x))
-                padding <- 0.005 * max(width, 1e-10 * max(abs(x)) + 1e-30)
-                nodes <- c(unique_x,
-                    (head(unique_x, -1) + tail(unique_x, -1)) / 2,
-                    min(x) - padding, max(x) + padding)
-                designs <- lapply(nodes, function(node) {
-                    delta <- x - node
-                    radius <- sort(abs(delta))[neighbours]
-                    if (radius <= 0) stop("zero neighbourhood range")
-                    scaled <- delta / radius
-                    weights <- (1 - pmin(abs(scaled), 1)^3)^3
-                    cbind(1, scaled, scaled^2) * sqrt(weights)
-                })
-                robust <- rep(1, length(y))
-                initial_trace <- NA_real_
-                for (iteration in seq_len(params$iterations)) {
-                    for (design in designs) {
-                        singular <- svd(design * sqrt(robust), nu=0, nv=0)$d
-                        if (min(singular) <= 1e-10 * max(singular))
-                            stop("weighted quadratic design is singular")
-                    }
-                    fit <- withCallingHandlers(stats::loess(
-                        y ~ x, weights=robust, degree=2, span=span,
-                        family="gaussian", control=stats::loess.control(
-                            surface="interpolate", statistics="approximate",
-                            trace.hat="exact", cell=0.2)
-                    ), warning=function(w) stop(conditionMessage(w)))
-                    if (iteration == 1) initial_trace <- fit$trace.hat
-                    residual <- abs(y - fit$fitted)
-                    cmad <- 6 * median(residual)
-                    if (cmad < .Machine$double.xmin) {
-                        robust <- rep(1, length(y))
-                    } else {
-                        robust <- ifelse(residual > 0.999 * cmad, 0,
-                            ifelse(residual <= 0.001 * cmad, 1,
-                                (1 - (residual / cmad)^2)^2))
-                    }
-                }
-                fit$trace.hat <- initial_trace
-                if (any(!is.finite(fit$fitted)) ||
-                    !is.finite(fit$trace.hat) ||
-                    fit$trace.hat >= length(y) - 1e-8)
-                    stop("nonestimable LOESS fit")
-                fit
+                if (floor(length(y) * span + 1e-5) < 3)
+                    stop("too few neighbours")
+                suppressWarnings(stats::loess(
+                    y ~ x, degree=2, span=span, family="symmetric",
+                    control=stats::loess.control(iterations=params$iterations,
+                        surface="interpolate", statistics="approximate",
+                        trace.hat="exact", cell=0.2)))
             }
-            objective <- function(span) {
+            objective <- function(span, restricted=FALSE) {
                 tryCatch({
                     fit <- fit_span(span)
                     n <- length(y)
+                    if (restricted && fit$trace.hat >= n - 1e-8) return(Inf)
                     sigma2 <- sum(fit$residuals^2) / (n - 1)
                     n * sigma2 / (n - fit$trace.hat)^2
                 }, error=function(e) Inf)
             }
             tryCatch({
                 span <- params$span
+                restricted <- FALSE
                 if (params$span_selection == "gcv") {
                     optimum <- suppressWarnings(stats::optimize(
                         objective, c(0.05, 0.95), tol=.Machine$double.eps^0.25))
+                    if (floor(length(y) * optimum$minimum + 1e-5) < 5 ||
+                        !is.finite(objective(optimum$minimum, TRUE))) {
+                        restricted <- TRUE
+                        optimum <- suppressWarnings(stats::optimize(
+                            function(s) objective(s, TRUE),
+                            c(max(0.05, 5 / length(y)), 0.95),
+                            tol=.Machine$double.eps^0.25))
+                    }
                     if (!is.finite(optimum$objective))
                         stop("no estimable rLOESS GCV span")
                     span <- optimum$minimum
                 }
+                if (floor(length(y) * span + 1e-5) < 5)
+                    stop("too few neighbours for final fit")
                 fit <- fit_span(span)
+                if (any(!is.finite(fit$fitted)) || !is.finite(fit$trace.hat) ||
+                    fit$trace.hat >= length(y) - 1e-8)
+                    stop("nonestimable LOESS fit")
                 selected[[length(selected) + 1L]] <- list(
                     feature=as.integer(i), batch=as.character(b),
-                    span=span, gcv=objective(span))
+                    span=span, gcv=objective(span),
+                        restricted_search=restricted)
                 supported <- targets[params$order[targets] >= min(x) &
                                      params$order[targets] <= max(x)]
                 if (length(supported)) result[i, supported] <- as.numeric(
@@ -294,14 +230,14 @@ function(mat, params) {
 """
 
 
-class RobustRLSCCorrector:
+class NativeMetaNormRLOESSCorrector:
     """MetaNorm rLOESS correction with leakage-free held-out QC validation.
 
     MetaNorm's full-input log-mean is adapted to nonblank input. An OOF fold
     additionally removes its held-out QCs from this centering reference.
-    Both backends reject singular LOESS fits instead of accepting an R-only
-    pseudoinverse fallback. The original Metanorm worker remains separately
-    available for unadapted full-fit reference comparisons.
+    Both internal kernels use a scaled pseudoinverse for rank-deficient
+    local fits. The public R backend calls the original Metanorm worker
+    separately from the internal stats::loess reference used here.
     """
 
     def __init__(
@@ -346,7 +282,7 @@ class RobustRLSCCorrector:
             "optimizer_tolerance": float(_OPTIMIZE_TOL),
             "family": "symmetric",
             "iterations": self.iterations,
-            "kernel_family": "gaussian; symmetric weights applied externally",
+            "kernel_family": "local quadratic with symmetric bisquare weights",
             "surface": "interpolate",
             "statistics": "approximate",
             "trace_hat": "exact",
@@ -360,16 +296,21 @@ class RobustRLSCCorrector:
             "minimum_qc_for_gcv": 6,
             "minimum_distinct_qc_orders": 4,
             "minimum_span_neighbours": 5,
-            "weighted_design_min_singular_ratio": 1e-10,
-            "symmetric_fit": "explicit source lowesw bisquare iterations",
+            "weighted_design_min_singular_ratio": float(SVD_RCOND),
+            "neighbour_count": "min(n, floor(n * span + 1e-5))",
+            "minimum_trial_neighbours": 3,
+            "symmetric_fit": "lowesw bisquare iterations",
             "source": "MetaNorm rLOESS / fANCOVA GCV / stats lowesw",
             "source_adaptations": [
                 "QC-only input; exclude Blank from log-mean centering",
                 "fold-local span, fitting and centering for QC validation",
-                "reject underdetermined weighted quadratic designs",
+                "require five neighbours, local support and positive "
+                "residual degrees of freedom for final fits",
+                "retry GCV on the admissible interval if the selected fit is "
+                "unsupported",
                 "isolate native code; no full-fit or R fallback",
             ],
-            "singular_fit_policy": "unavailable; no pseudoinverse fallback",
+            "singular_fit_policy": "column-scaled SVD pseudoinverse",
             "outside_qc_support": "missing; no extrapolation",
             "blank_policy": "excluded from fit and center; passthrough",
             "oof_center": "exclude held-out QC values",
@@ -394,7 +335,7 @@ class RobustRLSCCorrector:
         if self.implementation == "r":
             result, provenance = run_r_function(
                 logged,
-                method="robust QC-RLSC",
+                method="MetaNorm-rLOESS",
                 package="stats",
                 function="stats::loess / fANCOVA GCV criterion",
                 code=_R_PREDICT,
@@ -443,6 +384,9 @@ class RobustRLSCCorrector:
                             "batch": str(batch),
                             "span": model.span_,
                             "gcv": model.gcv_,
+                            "neighbours": model.neighbours_,
+                            "restricted_search": model.restricted_search_,
+                            "rank_deficient": bool(model.model_.rank_deficient),
                         }
                     )
                 except ValueError as exc:
@@ -465,8 +409,12 @@ class RobustRLSCCorrector:
         order_array: np.ndarray,
         *,
         blank_mask: np.ndarray | None = None,
-    ) -> dict[str, tuple[pd.DataFrame, pd.DataFrame]]:
+        fold_ids: np.ndarray | None = None,
+        plan=None,
+    ) -> dict[str, tuple[pd.DataFrame, pd.DataFrame | None]]:
         """Protect the application process from native-library failures."""
+        if plan is not None:
+            fold_ids = np.asarray(plan.fold_ids)
         if self.implementation == "r":
             return self._fit_transform(
                 intensity_df,
@@ -474,6 +422,7 @@ class RobustRLSCCorrector:
                 qc_mask,
                 order_array,
                 blank_mask=blank_mask,
+                fold_ids=fold_ids,
             )
         # Own this executor: joblib Parallel adds memmapping state to its
         # global reusable executor, so sharing that pool would corrupt the
@@ -487,6 +436,7 @@ class RobustRLSCCorrector:
             qc_mask,
             order_array,
             blank_mask,
+            fold_ids,
         )
         try:
             output, provenance, diagnostics = future.result()
@@ -508,7 +458,8 @@ class RobustRLSCCorrector:
         order_array: np.ndarray,
         *,
         blank_mask: np.ndarray | None = None,
-    ) -> dict[str, tuple[pd.DataFrame, pd.DataFrame]]:
+        fold_ids: np.ndarray | None = None,
+    ) -> dict[str, tuple[pd.DataFrame, pd.DataFrame | None]]:
         """Correct all samples and independently refit each held-out fold."""
         values = intensity_df.to_numpy(dtype=float, copy=True)
         batches = np.asarray(batch_array)
@@ -529,7 +480,7 @@ class RobustRLSCCorrector:
         if (qc & blank).any():
             raise ValueError("A sample cannot be both QC and Blank.")
         if np.isinf(values[:, ~blank]).any() or (values[:, ~blank] <= 0).any():
-            raise ValueError("robust QC-RLSC needs positive raw intensities.")
+            raise ValueError("MetaNorm-rLOESS needs positive raw intensities.")
         logged_values = np.full(values.shape, np.nan)
         logged_values[:, ~blank] = np.log2(values[:, ~blank])
         logged = pd.DataFrame(
@@ -547,10 +498,12 @@ class RobustRLSCCorrector:
         if self.implementation == "python":
             self.provenance = {
                 "implementation": "python",
-                "method": "robust QC-RLSC",
-                "package": "scikit-misc",
-                "package_version": importlib.metadata.version("scikit-misc"),
-                "function": "skmisc.loess.loess",
+                "method": "MetaNorm-rLOESS",
+                "package": "numpy",
+                "package_version": np.__version__,
+                "function": (
+                    "pimqc.processing.correction.rloess_kernel.fit_local"
+                ),
                 "parameters": self.parameters,
                 "seed": self.random_state,
             }
@@ -566,50 +519,94 @@ class RobustRLSCCorrector:
             result[np.isnan(values)] = np.nan
             return result
 
-        full_prediction = self._predict(
-            logged, batches, order, qc, blank, "full"
+        execution = {}
+        self.diagnostics["execution"] = execution
+        full = run_full_fit(
+            lambda: correct(
+                self._predict(logged, batches, order, qc, blank, "full"),
+                np.zeros(qc.shape, dtype=bool),
+            ),
+            execution,
         )
-        full = correct(full_prediction, np.zeros(qc.shape, dtype=bool))
-        oof = full.copy()
-        oof[:, qc] = np.nan
-        folds = assign_qc_folds(
-            batches,
-            qc,
-            self.cv_folds,
-            self.random_state,
-            strategy=self.validation_strategy,
-            order_array=order,
-        )
-        for fold in np.unique(folds[folds >= 0]):
-            held_out = folds == fold
-            prediction = self._predict(
-                logged, batches, order, qc & ~held_out, blank, f"fold_{fold}"
+
+        def validate():
+            oof = full.copy()
+            oof[:, qc] = np.nan
+            folds = (
+                np.full(len(qc), -1, dtype=int)
+                if fold_ids is None
+                else np.asarray(fold_ids)
             )
-            corrected = correct(prediction, held_out)
-            oof[:, held_out] = corrected[:, held_out]
-        self.diagnostics["fold_assignments"] = folds.tolist()
-        self.diagnostics["qc_oof_observed_coverage"] = float(
-            (np.isfinite(oof[:, qc]) & np.isfinite(values[:, qc])).sum()
-            / max(1, np.isfinite(values[:, qc]).sum())
-        )
+            if folds.shape != qc.shape or folds.dtype.kind not in "iu":
+                raise ValueError("rLOESS fold_ids must be aligned integers.")
+            if not np.any(folds >= 0):
+                execution.update(
+                    oof_status="unavailable", oof_seconds=0.0, folds=[]
+                )
+                return None
+
+            def predict_fold(fold):
+                held_out = folds == fold
+                prediction = self._predict(
+                    logged,
+                    batches,
+                    order,
+                    qc & ~held_out,
+                    blank,
+                    f"fold_{fold}",
+                )
+                return correct(prediction, held_out)
+
+            def accept_fold(fold, corrected):
+                oof[:, folds == fold] = corrected[:, folds == fold]
+
+            execute_oof_folds(
+                folds,
+                predict_fold,
+                accept_fold=accept_fold,
+                record_factory=lambda fold: {
+                    "train_qc_ids": [
+                        str(x)
+                        for x in intensity_df.columns[qc & (folds != fold)]
+                    ],
+                    "held_out_ids": [
+                        str(x) for x in intensity_df.columns[folds == fold]
+                    ],
+                },
+                diagnostics=execution,
+            )
+            self.diagnostics["fold_assignments"] = folds.tolist()
+            self.diagnostics["qc_oof_observed_coverage"] = float(
+                (np.isfinite(oof[:, qc]) & np.isfinite(values[:, qc])).sum()
+                / max(1, np.isfinite(values[:, qc]).sum())
+            )
+            return oof
+
+        oof = run_oof_validation(validate, execution)
         frames = []
         for result in (full, oof):
+            if result is None:
+                frames.append(None)
+                continue
             frame = pd.DataFrame(
                 result, index=intensity_df.index, columns=intensity_df.columns
             )
             frame.attrs.update(intensity_df.attrs)
             frames.append(frame)
-        return {"robust QC-RLSC corrected": (frames[0], frames[1])}
+        return {"MetaNorm-rLOESS corrected": (frames[0], frames[1])}
 
 
 def _native_fit_transform(
-    engine: RobustRLSCCorrector,
+    engine: NativeMetaNormRLOESSCorrector,
     frame: pd.DataFrame,
     batches: np.ndarray,
     qc: np.ndarray,
     order: np.ndarray,
     blank: np.ndarray | None,
+    folds: np.ndarray | None = None,
 ) -> tuple[dict, dict, dict]:
     """Run the native computation in its supervised, dedicated worker."""
-    output = engine._fit_transform(frame, batches, qc, order, blank_mask=blank)
+    output = engine._fit_transform(
+        frame, batches, qc, order, blank_mask=blank, fold_ids=folds
+    )
     return output, engine.provenance, engine.diagnostics

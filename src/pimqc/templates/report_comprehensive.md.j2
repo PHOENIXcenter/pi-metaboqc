@@ -49,12 +49,34 @@ Sample missing-value filtering was not run.
 {% endif %}
 
 {% if fw.get('execution_status') == 'skipped' %}
-Feature missing-value filtering was skipped: {{ fw.get('skip_reason', 'No target missing values.') }} No missingness-classification dashboard was generated.
+Feature missing-value filtering was skipped. {{ fw.get('skip_reason', 'No target missing values.') }}{% if fw.get('quality_route_counts') %} All **{{ fw.quality_route_counts.get('R-route', 0) }}** features entered the regular R-route quality checks.{% endif %}
 {% else %}
 
-Feature-level missing-value filtering was executed at the **{{ fw.get('filtering_level', 'N/A') }}** level. The **R-route (reconstruction route)** retains features meeting the baseline missingness limits (Group: **{{ fw_thresh.get('mv_group_tol', 'N/A') }}**; QC: **{{ fw_thresh.get('mv_qc_tol', 'N/A') }}**). The **S-route (special-handling route)** retains features through a group-pattern rule or low-intensity QC rescue, using a group missingness tolerance of **{{ fw_thresh.get('mnar_group_mv_tol', 'N/A') }}** and a QC missingness tolerance of **{{ fw_thresh.get('mnar_qc_mv_tol', 'N/A') }}**. These operational routes determine downstream handling; they do not identify statistical missingness mechanisms or establish biological absence.
+Feature-level filtering used the **{{ fw.get('filtering_level', 'N/A') }}** level.{% if fw_thresh.get('mv_global_tol') is number %} Both routes required a global missing fraction at or below **{{ fw_thresh.mv_global_tol }}**.{% endif %} {% if fw.get('filtering_level') == 'Group' %}The **R-route (regular quality group)** required at least one actual-sample group with a missing fraction at or below **{{ fw_thresh.get('mv_group_tol', 'N/A') }}**. The configured pooled-QC baseline of **{{ fw_thresh.get('mv_qc_tol', 'N/A') }}** applies when group information is absent. A feature with sufficiently contrasting group missingness (maximum at least **{{ fw_thresh.get('mnar_group_mv_tol', 'N/A') }}**) or a low-intensity QC rescue qualified for the **S-route (group or QC rescue)**.{% else %}The **R-route (regular quality group)** used a pooled-QC missing fraction at or below **{{ fw_thresh.get('mv_qc_tol', 'N/A') }}**. Low-intensity QC rescue qualified a feature for the **S-route (group or QC rescue)**.{% endif %} The QC rescue required a pooled-QC missing fraction above **{{ fw_thresh.get('mnar_qc_mv_tol', 'N/A') }}** and low median QC intensity.
+
+{% set subject_evidence = fw.get('subject_evidence_counts', {}) -%}
+{% if fw.get('batch_detection') %}
+The batch detection screen found **{{ fw.batch_detection.flagged_features }}** features without any measured QC or study intensity in at least one evaluable batch. The **{{ fw.batch_detection.policy }}** policy excluded **{{ fw.batch_detection.excluded_features }}** features at this gate. The feature tracking table records each batch's detection counts and retained injection counts by role.{% if fw.batch_detection.unevaluable_batches %} No analytical injections remained for evaluation in {{ fw.batch_detection.unevaluable_batches | join(', ') }}.{% endif %}
+
+{% endif %}
+{% set groups = fw.get('subject_test_group_counts', {}) %}
+{% if groups and (subject_evidence or fw.get('joint_test_routing')) %}
+The solid boxes assign each feature's quality route. The dashed study-sample branch checks the measured intensity distribution. The truncated Kolmogorov–Smirnov (KS) test assesses fit to a left-truncated reference. The Cucconi test assesses differences in location or scale relative to a synthetic reference. Each test receives its own Benjamini–Hochberg adjustment. `Subject_Test_Summary.csv` counts features by quality route and test outcome. “Undetermined” means a usable pair of adjusted test results was unavailable.
+
+Of {{ fw_ret.get('pre_mv_filter_count', 'the input') }} features, **{{ groups.get('subject_complete', 0) }}** were complete in the actual samples. Among the features with paired results, both tests rejected for **{{ groups.get('dual_rejection', 0) }}**, only KS rejected for **{{ groups.get('ks_only', 0) }}**, only Cucconi rejected for **{{ groups.get('cucconi_only', 0) }}**, and neither rejected for **{{ groups.get('dual_nonrejection', 0) }}** (q ≤ 0.05 per test). **{{ groups.get('undetermined', 0) }}** were undetermined.{% set high_mv = fw.get('undetermined_prescreen_counts', {}).get('excluded_ge_0.80', 0) %}{% if high_mv %} Of these, {{ high_mv }} had at least 80% actual-sample missingness at prescreening.{% endif %} {% if resolved_config.get('MissingValueImputer', {}).get('imputation_policy') == 'joint_tests' %}The downstream imputation policy uses the paired outcomes for locally supported, original actual-sample gaps.{% else %}The downstream role-aware policy uses support, provenance and documented censoring evidence independently of these test outcomes.{% endif %}
+{% elif subject_evidence %}
+The actual-sample screen found {{ subject_evidence.get('no_missing_subject', 0) }} features with complete observations. After separate BH adjustment at q ≤ 0.05, the truncated KS and Cucconi tests both rejected their respective reference for {{ subject_evidence.get('dual_reference_rejection', 0) }} features, neither rejected for {{ subject_evidence.get('dual_reference_not_rejected', 0) }}, and the tests disagreed for {{ subject_evidence.get('discordant', 0) }}. The prescreen found no missingness association for {{ subject_evidence.get('no_detected_missingness_dependence', 0) }} features. {{ subject_evidence.get('insufficient_evidence', 0) }} had insufficient evidence{% if subject_evidence.get('no_subject_samples') %}, and {{ subject_evidence.no_subject_samples }} had no actual samples{% endif %}. The detection-pattern rules determined the quality group independently.
+{% elif resolved_config.get('FeatureFilter', {}).get('missingness_diagnostics') %}
+The selected diagnostic profile was **{{ resolved_config.FeatureFilter.get('missingness_diagnostic_profile') }}**. See the per-reference diagnostics for available tests.
+{% else %}
+The actual-sample KS and Cucconi screen was not run.
+{% endif %}
 
 Out of the initial **{{ fw_ret.get('pre_mv_filter_count', 'N/A') }}** raw features, **{{ fw_cls.get('r_route_count', fw_cls.get('mar_count', 'N/A')) }}** R-route and **{{ fw_cls.get('s_route_count', fw_cls.get('mnar_total', 'N/A')) }}** S-route features successfully met the stringency criteria and were retained (Retention rate: **{{ fw_ret.get('retention_rate_pct', 'N/A') }}**%).
+{% if fw_cls.get('mnar_group') is number and fw_cls.get('mnar_qc') is number and fw_cls.get('mnar_total') is number -%}
+{% set overlap = fw_cls.mnar_group + fw_cls.mnar_qc - fw_cls.mnar_total -%}
+Among S-route features, {{ fw_cls.mnar_group - overlap }} met only the group rule, {{ fw_cls.mnar_qc - overlap }} met only the QC rule, and {{ overlap }} met both.
+{% endif %}
 
 ![**Missing-Value Classification Dashboard**](../02_MV_Filtered/MV_Classification_Dashboard.svg){.full-width-image}
 {% endif %}
@@ -75,18 +97,12 @@ Out of the initial **{{ fw_ret.get('pre_mv_filter_count', 'N/A') }}** raw featur
     {%- endif -%}
 {%- endfor %}
 
-To mitigate time-dependent instrument drift, within-batch intensity fluctuations, and systemic batch effects, the pipeline executed a sequential signal correction architecture. The requested correction mode was **{{ sc_requested_method }}**{% if sc_is_auto %}, and AUTO selection delivered **{{ sc_selected_method }}**{% endif %}.
+The pipeline used **{{ sc_requested_method }}** correction{% if sc_is_auto %} and selected **{{ sc_selected_method }}**{% endif %}.
 
 {{ original_r(sc_selection) }}
 
-{% if sc_ns.has_oof -%}
-**Dual-evaluation framework.** The correction module reports two complementary QC relative standard deviation (RSD) summaries when applicable.
+The Full model produces the corrected matrix. {% if sc_ns.has_oof or (sc_is_auto and 'oof_consistency' in correction_profile.components) %}Out-of-fold (OOF) predictions come from fits that exclude the corresponding QC injections.{% else %}QC relative standard deviation (RSD) describes the Full-model output.{% endif %}
 
-- **Cross-validation/out-of-fold (CV/OOF) evaluation:** QC RSD is estimated from K-fold OOF predictions, providing a held-out assessment of whether the fitted trend generalizes beyond the QC samples used during model fitting.
-- **Global-model output:** QC RSD is estimated from the final model fitted on all valid QC samples, representing the corrected data matrix delivered for downstream analysis.
-{%- else -%}
-**Global-model correction.** QC RSD is measured on the corrected QC columns of the full-data output. This is a descriptive diagnostic, not held-out validation; fitting inputs depend on the selected method.
-{%- endif %}
 {% for stage in sc_stages -%}
 {%- set stage_title = ('Phase ' ~ loop.index ~ ': ' if sc_stages | length > 1 else '') ~ stage.get('stage_name', 'Unknown Stage') %}
 {%- set stage_oof_rsd = stage.get('stage_qc_rsd_oof') %}
@@ -94,16 +110,16 @@ To mitigate time-dependent instrument drift, within-batch intensity fluctuations
 **{{ stage_title }}.** The pipeline used the **{{ stage.get('algorithm', 'Unknown') }}** algorithm.
 {%- set params = stage.get('parameters', {}) %}
 {%- if params -%}
-{%- if 'loess_span' in params %} The model used a LOESS span of **{{ params.get('loess_span') }}**.{%- endif -%}
+{%- if 'loess_span' in params %}{% if params.get('rlsc_span_selection') == 'gcv' %} The LOESS span was selected by trace-based GCV over **{{ params.get('rlsc_span_range') }}**.{% else %} The model used a LOESS span of **{{ params.get('loess_span') }}**.{% endif %}{%- endif -%}
 {%- if 'n_estimators' in params %} The random-forest model used **{{ params.get('n_estimators') }}** decision trees{% if 'n_corr_features' in params %} with **{{ params.get('n_corr_features') }}** highly correlated features{% endif %}.{%- endif -%}
 {%- if 'svr_kernel' in params %} The SVR model used a **{{ params.get('svr_kernel') }}** kernel, regularization parameter **C={{ params.get('svr_c') }}**, and gamma **{{ params.get('svr_gamma') }}**.{%- endif -%}
-{%- if 'ruv_k' in params %} The RUV-III model used a singular-value decomposition (SVD) projection with **k={{ params.get('ruv_k') }}** latent factors.{%- endif -%}
-{%- if 'cv_folds' in params and stage_oof_rsd is number %} The requested cross-validation setting was **{{ params.get('cv_folds') }}** folds; effective folds are recorded in the validation passport.{%- endif -%}
+{%- if 'ruv_k' in params %} The {{ stage.get('algorithm', 'RUV') }} model used **k={{ params.get('ruv_k') }}** latent factors.{%- endif -%}
+{%- if 'cv_folds' in params and stage_oof_rsd is number %} The requested cross-validation setting was **{{ params.get('cv_folds') }}** folds. The validation record lists the effective folds.{%- endif -%}
 {%- endif %}
 {%- if not loop.last %}
 {%- if stage_oof_rsd is number and stage_full_rsd is number %}
 
-This phase achieved a CV/OOF-evaluated QC RSD of **{{ (stage_oof_rsd * 100) | round(2) }}%**, while the applied global model reduced the QC RSD to **{{ (stage_full_rsd * 100) | round(2) }}%**.
+QC RSD was **{{ (stage_full_rsd * 100) | round(2) }}%** for the Full model and **{{ (stage_oof_rsd * 100) | round(2) }}%** for OOF predictions.
 {%- elif stage_full_rsd is number %}
 
 This phase reduced the QC RSD to **{{ (stage_full_rsd * 100) | round(2) }}%** using the finalized global model.
@@ -113,10 +129,8 @@ This phase completed without a reportable QC RSD summary.
 {%- endif %}
 {%- endif %}
 {% endfor %}
-{% if sc_perf.get('median_qc_rsd_baseline') is not none and sc_perf.get('median_qc_rsd_current_full') is not none -%}
-Overall, the signal correction module reduced the median QC RSD from an initial baseline of **{{ (sc_perf.get('median_qc_rsd_baseline') * 100) | round(2) }}%** to a finalized global-model RSD of **{{ (sc_perf.get('median_qc_rsd_current_full') * 100) | round(2) }}%**{% if sc_perf.get('median_qc_rsd_current_oof') is not none %} (CV/OOF evaluated: **{{ (sc_perf.get('median_qc_rsd_current_oof') * 100) | round(2) }}%**){% endif %}{% if sc_perf.get('relative_noise_reduction_full') is not none %}, achieving a relative noise reduction of **{{ (sc_perf.get('relative_noise_reduction_full') * 100) | round(2) }}%**{% endif %}.
-{% elif sc_perf.get('median_qc_rsd_current_full') is not none -%}
-Overall, the finalized global model achieved a median QC RSD of **{{ (sc_perf.get('median_qc_rsd_current_full') * 100) | round(2) }}%**{% if sc_perf.get('median_qc_rsd_current_oof') is not none %} (CV/OOF evaluated: **{{ (sc_perf.get('median_qc_rsd_current_oof') * 100) | round(2) }}%**){% endif %}.
+{% if sc_perf.get('median_qc_rsd_current_full') is not none -%}
+Median QC RSD was {% if sc_perf.get('median_qc_rsd_baseline') is not none %}**{{ (sc_perf.get('median_qc_rsd_baseline') * 100) | round(2) }}%** before correction and {% endif %}**{{ (sc_perf.get('median_qc_rsd_current_full') * 100) | round(2) }}%** for the Full model{% if sc_perf.get('relative_noise_reduction_full') is not none %} (relative reduction of **{{ (sc_perf.get('relative_noise_reduction_full') * 100) | round(2) }}%**){% endif %}.{% if sc_perf.get('median_qc_rsd_current_oof') is not none %} Median QC RSD for OOF predictions was **{{ (sc_perf.get('median_qc_rsd_current_oof') * 100) | round(2) }}%**.{% endif %}
 {% else -%}
 Signal correction was applied, but QC RSD metrics are currently unavailable.
 {% endif -%}
@@ -124,7 +138,34 @@ Signal correction was applied, but QC RSD metrics are currently unavailable.
 {%- set primary_algo = sc_stages[0].get('algorithm', 'Unknown') -%}
 {% if sc_is_auto %}
 {% if summary_tables.get('correction_candidates') %}
-The table reports the technical-precision, canonical D-ratio, and sample-structure evidence used by AUTO correction selection. Technical precision combines median and feature-wise QC-RSD improvement; D-ratio measures the QC standard deviation relative to combined QC and biological-sample variation. The candidate dashboard compares feature-wise QC-RSD and D-ratio distributions on shared axes. QC-RSD retains each method's intra/inter correction stages and any available OOF and full-model results; D-ratio shows the final-stage distributions. Detailed metrics remain in `Report_Input.json`.
+The table ranks candidates by AUTO score and shows each component before weighting.{% if correction_profile.percentages %} In column order, the effective weights were **{{ correction_profile.percentages | join(', ') }}**.{% endif %} Unscored methods appear last with the reason for exclusion.
+{% if correction_profile.full_only %}
+The available QC injections could not support shared OOF evaluation. AUTO used the Full fallback profile for every candidate.
+{% endif %}
+{% if 'qc_performance' in correction_profile.components %}
+**QC performance** (QC precision in the dashboard) gives equal weight to the supported Full-model improvement scores for QC-RSD and bounded D-ratio.
+{% elif 'technical_precision' in correction_profile.components %}
+This run scored **QC technical precision** (QC-RSD improvement) and **D-ratio** improvement separately.
+{% endif %}
+{% if 'heldout_qc_gain' in correction_profile.components %}
+**Held-out QC gain** measures the relative reduction in RSD for the same QC injections before correction and after OOF prediction. Each eligible feature, batch and fold receives a score from 0 to 1. No improvement or an incomplete prediction scores zero. AUTO averages scores across folds, then batches, then features.
+{%- for candidate in sc_selection.get('candidate_results', []) if candidate.get('selected') %}
+    {%- set gain = candidate.get('heldout_qc_gain') or {} %}
+    {%- set ci = gain.get('ci95') or [] %}
+    {%- if gain.get('score') is number and ci | length == 2 and ci[0] is number and ci[1] is number %} For {{ candidate.method }}, the gain was **{{ '%.4f' | format(gain.score) }}** (95% CI from feature resampling, {{ '%.4f' | format(ci[0]) }} to {{ '%.4f' | format(ci[1]) }}).{% endif %}
+{%- endfor %}
+{% endif %}
+{% if 'oof_consistency' in correction_profile.components %}
+{% if sc_selection.get('candidate_results', []) | selectattr('oof_constraint', 'defined') | map(attribute='oof_constraint') | selectattr('metric_basis', 'equalto', 'featurewise_canberra_fixed_input_support') | list %}
+**Full/OOF agreement** compares QC-RSD and D-ratio on matching measurements. Features without sufficient paired Full and held-out estimates receive zero agreement credit.{% set least = namespace(coverage=1.0, method=none, paired=none, eligible=none) %}{% for candidate in sc_selection.get('candidate_results', []) %}{% set e = candidate.get('oof_constraint') or {} %}{% if e.get('feature_coverage') is number and e.feature_coverage < least.coverage %}{% set least.coverage = e.feature_coverage %}{% set least.method = candidate.method %}{% set least.paired = e.paired_feature_count %}{% set least.eligible = e.expected_feature_count %}{% endif %}{% if candidate.get('selected') and e.get('predicted_qc_count') is number and e.get('expected_qc_count') is number %} For the selected method, {{ e.predicted_qc_count }}/{{ e.expected_qc_count }} eligible QC cells received held-out predictions.{% endif %}{% endfor %}{% if least.method %} {{ least.method }} had the lowest paired feature coverage ({{ least.paired }}/{{ least.eligible }}, {{ (least.coverage * 100) | round(1) }}%).{% endif %} Per-method and per-feature denominators are available in the correction-stage OOF consistency and feature tables.
+{% else %}
+**Full/OOF agreement** reports the consistency score recorded for this run.
+{% endif %}
+{% endif %}
+
+{% if 'sample_structure' in correction_profile.components %}
+**Study-sample structure** measures how well correction preserves relationships among study samples.
+{% endif %}
 
 Table: Correction Candidate Comparison
 {{ summary_tables.get('correction_candidates', '') }}
@@ -134,7 +175,7 @@ Table: Correction Candidate Comparison
 ![**AUTO Correction Candidate Distribution Dashboard**](../03_Corrected_Data/Correction_Candidate_Dashboard_{{ primary_algo | replace(' ', '_') }}.svg){.full-width-image}
 {% endif %}
 
-![**AUTO Correction Selection Dashboard**](../03_Corrected_Data/Correction_Dashboard_{{ primary_algo | replace(' ', '_') }}.svg){.full-width-image}
+![**AUTO selection for signal correction ({{ primary_algo }})**](../03_Corrected_Data/Correction_Dashboard_{{ primary_algo | replace(' ', '_') }}.svg){.full-width-image}
 {% else %}
 ![**Signal Correction Dashboard: {{ primary_algo }}**](../03_Corrected_Data/Correction_Dashboard_{{ primary_algo | replace(' ', '_') }}.svg){.full-width-image}
 {% endif %}{% endif %}
@@ -167,11 +208,21 @@ Following missing-value screening and signal correction, blank/QC and QC-RSD che
 
 **Tier 1: Background Noise Elimination (Blank/QC Ratio Check)**
 
-To filter out ubiquitous environmental contaminants, solvent impurities, and instrument background noise, a Blank/QC intensity ratio check was applied. Features with an average Blank-to-QC ratio exceeding the threshold of {{ lq_thresh.get('blank_qc_ratio_tol', 'N/A') }} were discarded. This procedure pruned a total of **{{ lq_drop.get('dropped_by_blank', {}).get('total', 'N/A') }}** features. Post-Blank check, **{{ lq_post_blank_total }}** features survived.
+{% if lq_params.get('blank_samples_present') == false or lq_params.get('qc_samples_present') == false %}
+The Blank/QC check was skipped because the input lacked {{ 'Blank' if lq_params.get('blank_samples_present') == false else 'QC' }} injections.
+{% else %}
+The Blank/QC filter used a mean intensity ratio threshold of {{ lq_thresh.get('blank_qc_ratio_tol', 'N/A') }} and removed **{{ lq_drop.get('dropped_by_blank', {}).get('total', 'N/A') }}** features. **{{ lq_post_blank_total }}** continued to the next check.
+{% set undetected = lq_params.get('quality_check_counts', {}).get('Ratio_Check', {}).get('Blank undetected (treated as zero)', 0) %}
+{% if undetected %}For {{ undetected }} features all Blank measurements were missing; the filter treated their background as zero.{% endif %}
+{% endif %}
 
 **Tier 2: Analytical Reproducibility Check (QC RSD Check)**
 
-An RSD threshold of {{ lq_thresh.get('qc_rsd_tol', 'N/A') }} was applied to the pooled QC samples. {% if lq_params.get('filtering_mode') == 'quality_only' %}Without upstream missingness classification, this quality-only check evaluated all features passing the Blank/QC check.{% else %}The check applied to R-route features; classified S-route features were exempted.{% endif %} A total of **{{ lq_drop.get('dropped_by_rsd', {}).get('total', 'N/A') }}** features failed this reproducibility test.
+{% if lq_params.get('qc_samples_present') == false %}
+QC-RSD was unavailable because the input had no QC injections.
+{% else %}
+The QC-RSD threshold was {{ lq_thresh.get('qc_rsd_tol', 'N/A') }}. {% if lq_params.get('filtering_mode') != 'quality_only' and lq_params.get('rescued_qc_rsd_policy', 'evaluate' if lq_params.get('joint_test_routing') else 'exempt') == 'evaluate' %}Both quality groups received the check whenever QC-RSD could be calculated. Rescued features retained with unverified precision numbered {{ lq_params.get('precision_unverified_count', 0) }}.{% elif lq_params.get('filtering_mode') == 'quality_only' %}Without upstream missingness classification, this quality-only check evaluated all features passing the Blank/QC check.{% else %}R-route features received the check. S-route features were exempt.{% endif %} This stage removed **{{ lq_drop.get('dropped_by_rsd', {}).get('total', 'N/A') }}** features. The tracking table records undefined QC-RSD values separately.
+{% endif %}
 
 The low-quality feature filtering cascade retained **{{ lq_post_rsd_total }}** features (**{{ lq_post_rsd.get('mar_count', 'N/A') }}** R-route and **{{ lq_post_rsd.get('mnar_count', 'N/A') }}** S-route).
 
@@ -189,12 +240,18 @@ The low-quality feature filtering cascade retained **{{ lq_post_rsd_total }}** f
 {% set imp_selection = imp_params.get('selection', {}) %}
 {% set imp_selection_results = imp_selection.get('candidate_results', []) %}
 {% set imp_status = imp_params.get('imputation_status', 'Pending') %}
+{% set routing = imp_params.get('missingness_routing', {}) %}
+{% set role_aware = routing.get('policy') in ['role_aware', 'joint_tests'] %}
+{% set benchmark_label = 'Reconstruction' if role_aware else 'R-route Imputation' %}
 
 {{ original_r(imp_selection) }}
 
 {% if imp_status == 'Skipped' %}
 No missing values were detected in the target analytical matrix; therefore, the imputation module was bypassed and the matrix was propagated unchanged.
 
+{% else %}
+{% if role_aware %}
+{% include 'imputation_routing.md.j2' %}
 {% else %}
 Route-aware imputation was applied to a matrix containing **{{ r_count }}** R-route features and **{{ s_count }}** S-route features. R-route denotes reconstruction from observed data; S-route denotes special handling of features retained through group-pattern or low-intensity QC rescue.
 
@@ -209,23 +266,28 @@ Missing values were imputed using **{{ s_method }}**. QRILC samples from an esti
 {% endif %}
 {% endif %}
 
-{% set correction_gaps = imp_params.get('missingness_routing', {}).get('correction_reconstruction_count', 0) %}
-{% if correction_gaps > 0 %}
+{% endif %}
+{% set correction_gaps = routing.get('correction_reconstruction_count', 0) %}
+{% if correction_gaps > 0 and not role_aware %}
 The correction stage introduced **{{ correction_gaps }}** missing intensity cells. These cells use R-route reconstruction independently of the original feature-level route; they are not automatically assigned a lower-tail imputation strategy.
 {% endif %}
-{% if r_count > 0 or correction_gaps > 0 %}
+{% if (role_aware and routing.get('counts', {}).get('reconstruction', 0)) or (not role_aware and (r_count > 0 or correction_gaps > 0)) %}
 {% set requested_mar_method = imp_selection.get('requested_method', 'N/A') | upper %}
 {% set selected_mar_method = imp_selection.get('selected_method', 'Unknown') %}
 {% set selected_mar_label = imp_selection.get('selected_label', selected_mar_method) %}
 {% set is_auto_imp = imp_selection.get('is_auto', requested_mar_method == 'AUTO') %}
 {% if is_auto_imp %}
-**Automatic R-route Imputation Selection**
+**Automatic {{ benchmark_label }} Selection**
 
-For reconstruction-routed cells (original R-route and any correction-induced missing entries), the pipeline evaluated candidate algorithms using the available masked simulation evidence. The algorithm selected for final execution was the **{{ selected_mar_label }}** method.
+{% if imp_selection.get('benchmark_available', true) %}
+The pipeline compared candidate algorithms on held-out observations and selected **{{ selected_mar_label }}** for reconstruction.
 {% else %}
-**Configured R-route Imputation Method**
+The pipeline selected **{{ selected_mar_label }}** by its fallback ordering because the data provided insufficient held-out observations for scoring.
+{% endif %}
+{% else %}
+**Configured {{ benchmark_label }} Method**
 
-For reconstruction-routed cells (original R-route and any correction-induced missing entries), the configured **{{ selected_mar_label }}** method was applied directly. Where a supported benchmark exists, its dashboard reports masked-reconstruction accuracy, masked-value distribution fidelity, and sample-structure preservation.
+For reconstruction targets, the pipeline applied the configured **{{ selected_mar_label }}** method.
 {% endif %}
 
 {% set sel_perf = namespace(value={}) %}
@@ -234,44 +296,66 @@ For reconstruction-routed cells (original R-route and any correction-induced mis
 {% set sel_perf.value = candidate %}
 {% endif %}
 {% endfor %}
-Specifically, the applied algorithm achieved a low-abundance normalized root mean square error (NRMSE) of {{ sel_perf.value.get('nrmse_low', 'N/A') }} and a global NRMSE of {{ sel_perf.value.get('nrmse_total', 'N/A') }}. The low-abundance stratum comprises masked observations from features whose median intensity is at or below the 25th percentile of all feature medians.
+{% if imp_selection.get('benchmark_available', true) %}
+The selected method had a total normalized root mean square error (NRMSE) of **{{ sel_perf.value.get('nrmse_total', 'N/A') }}** on the held-out cells.{% if is_auto_imp %} AUTO uses this total for its reconstruction component.{% endif %}
+{% for role in ['qc', 'subject'] -%}
+{% set error = sel_perf.value.get('masked_' ~ role ~ '_nrmse') -%}
+{% if error is number %}{{ 'QC' if role == 'qc' else 'Actual-sample' }} NRMSE was **{{ error | round(4) }}** on {{ sel_perf.value.get('masked_' ~ role ~ '_count') | int }} withheld cells.
+{% endif %}
+{% endfor %}
 
 #### Masked-Value Distribution Fidelity
 
-Distribution fidelity was evaluated within the same GMM-plus-noise masked simulation used for R-route method selection. This intensity-aware reconstruction challenge is not a simulation of a named statistical missingness mechanism. Artificially masked values from QC and biological samples were pooled, and the reconstructed values were compared with their corresponding masked truth values.
+Distribution fidelity was evaluated on the same hidden observations used for reconstruction. The configured masking strategy was **{{ imp_params.get("evaluation_mask", {}).get("strategy", resolved_config.get("MissingValueImputer", {}).get("mask_strategy", "unrecorded")) }}**. Artificially masked QC and biological observations were pooled and their reconstructions compared with the corresponding withheld intensities.
+{% set eval_mask = imp_params.get('evaluation_mask', {}) %}
+{% if eval_mask.get('masked') is number %}The shared mask hid {{ eval_mask.masked }} of {{ eval_mask.observed }} observed cells (seed {{ eval_mask.seed }}).{% endif %}
+{% if eval_mask.get('strategy') == 'gmm_low_abundance' and eval_mask.get('strata') %}The `Imputation_Mask_Support.csv` export records observed and withheld cell counts by abundance stratum, batch, and sample role.{% endif %}
 {% set imp_jsd = sel_perf.value.get('jsd_total', 'N/A') %}
 {% set imp_wasserstein = sel_perf.value.get('wasserstein_normalized', 'N/A') %}
 
-The selected method yielded a Jensen-Shannon distance of **{{ imp_jsd | round(3) if imp_jsd is number else imp_jsd }}** and a normalized Wasserstein distance of **{{ imp_wasserstein | round(3) if imp_wasserstein is number else imp_wasserstein }}** for the pooled masked values{% if sel_perf.value.get('auto_score') is number %} (AUTO score: **{{ sel_perf.value.get('auto_score') | round(3) }}**){% endif %}.
+The selected method yielded a Jensen-Shannon distance of **{{ imp_jsd | round(3) if imp_jsd is number else imp_jsd }}** and a normalized Wasserstein distance of **{{ imp_wasserstein | round(3) if imp_wasserstein is number else imp_wasserstein }}** for the pooled masked values{% if is_auto_imp and sel_perf.value.get('auto_score') is number %} (AUTO score **{{ '%.4f' | format(sel_perf.value.get('auto_score')) }}**){% endif %}.
 {% if summary_tables.get('imputation_candidates') %}
-The table reports the masked-value reconstruction metrics used to compare the available R-route candidates. JSD and normalized Wasserstein distance assess reconstruction fidelity against the masked truth values; they are distinct from the post-imputation QA distances shown in the QA dashboards.
+Every benchmarked method uses the same held-out measurements. Total NRMSE compares every withheld value with its final prediction, including fallback, and scales the error by the range of the withheld measurements. A method with incomplete delivery reports its coverage and the reason a full-mask score is unavailable. Lower NRMSE indicates closer agreement with the measurements. Higher AUTO scores indicate better combined reconstruction, distribution fidelity and sample-structure preservation.
 
-Table: R-route Imputation Candidate Comparison
+Table: {{ benchmark_label }} Candidate Comparison
 {{ summary_tables.get('imputation_candidates', '') }}
 
 {% endif %}
 
 {% if summary_tables.get('imputation_candidates') %}
-The candidate dashboard compares masked-value reconstruction across the AUTO candidates; the asterisk identifies the selected method.
+The table lists methods by descending AUTO score and gives the evaluation status for methods without a score. AUTO chooses among eligible methods fitted on the shared holdout. The table marks the selected method, which the dashboard identifies with an asterisk.
 
 {% if imp_selection.get('benchmark_available', true) %}
-![**R-route Imputation Candidate Dashboard**](../05_Imputation/Imputation_Candidate_Dashboard_{{ selected_mar_label }}.svg){.full-width-image}
+![**{{ benchmark_label }} Candidate Dashboard**](<../05_Imputation/Imputation_Candidate_Dashboard_{{ selected_mar_label }}.svg>){.full-width-image}
 {% endif %}
 {% endif %}
 
-{% if imp_selection.get('benchmark_available', true) %}
-![**R-route Imputation Dashboard: {{ selected_mar_label }}**](../05_Imputation/Imputation_Dashboard_{{ selected_mar_label }}.svg){.full-width-image}
+![**{% if is_auto_imp %}AUTO selection for imputation ({{ selected_mar_label }}){% else %}Imputation with {{ selected_mar_label }}{% endif %}**](<../05_Imputation/Imputation_Dashboard_{{ selected_mar_label }}.svg>){.full-width-image}
 {% else %}
-A supported masked benchmark was unavailable; no reconstruction dashboard was generated. Inspect the recorded candidate status and missingness-routing diagnostics.
+The applied method has no supported masked benchmark.{% if summary_tables.get('imputation_candidates') %} The table records candidate status and any reported errors.{% endif %}
+{% if summary_tables.get('imputation_candidates') %}
+Table: {{ benchmark_label }} Candidate Status
+{{ summary_tables.get('imputation_candidates', '') }}
+{% if imp_selection_results and is_auto_imp %}
+![**{{ benchmark_label }} Candidate Dashboard**](<../05_Imputation/Imputation_Candidate_Dashboard_{{ selected_mar_label }}.svg>){.full-width-image}
+{% endif %}
+{% endif %}
 {% endif %}
 {% else %}
-No R-route features required processing; R-route benchmarking and its dashboards were not generated.
+{% if role_aware %}The pipeline reconstructed 0 cells and retained **{{ routing.get('retained_target_na_count', 0) }}** target cells as NA under the selected policy.{% else %}No missing cells required reconstruction.{% endif %}
+{% endif %}
+{% set completion = routing.get('completion') or {} %}
+{% if role_aware and not imp_selection.get('benchmark_available', true) and (completion.get('delivery_by_role') if completion else routing.get('by_role')) %}
+![**Imputation cell routing**](../05_Imputation/Imputation_Routing.svg){.full-width-image}
 {% endif %}
 {% endif %}
 
 ### 1.6 Normalization
 
 {%- set norm_params = normalization.get('pipeline_params', {}) -%}
+{% if norm_params.get('execution_status') == 'not_run' %}
+Normalization and its QA were skipped. {{ norm_params.get('reason') }} The final exported matrix is the Step 05 imputation result.
+{% else %}
 {%- set norm_strat = norm_params.get('strategies', {}) -%}
 {%- set norm_method = norm_strat.get('normalization_method', 'N/A') | upper -%}
 {%- set norm_selection = norm_params.get('selection', {}) -%}
@@ -286,12 +370,12 @@ Systematic analytical variation, including global concentration differences, dil
 {% if is_auto_norm %}
 #### Automatic Normalization Selection
 
-The normalization strategy was selected automatically from predefined log-only, sample-wise scaling, distribution-alignment, and variance-stabilizing candidates. Each candidate was evaluated on a common log-like view using four label-independent criteria: QC relative log expression (RLE) alignment change, QC variance stabilization, QC structure distance improvement, and sample structure preservation. The robust Log2-only strategy served as the neutral reference for candidate scoring, while the sample structure term combined actual-sample neighborhood trustworthiness, distance-rank preservation, and distance-scale preservation. The selected strategy was **{{ norm_selection.get('selected_label', norm_selection.get('selected_method', norm_method)) | replace('_', ' ') }}**
-{%- if norm_selection.get('selected_score') is number %} with an overall score of **{{ norm_selection.get('selected_score') | round(3) }}**{%- endif -%}
+The normalization strategy was selected automatically from the configured candidates on a common log-like scale. {% if norm_selection.get('qc_rle_reference') == 'heldout_same_material' %}For QC relative log expression (RLE), each eligible QC was compared with a reference spectrum built from other injections of the same QC material. The variance component weighted QC repeat dispersion and its intensity dependence 3:1. QC-to-center and QC-to-QC distances shared the same input feature scales. Technical scores used the log-only baseline and a fixed change-to-score mapping. {% endif %}The study sample component captured preservation of neighbors, distance ranks and distance scale. The selected strategy was **{{ norm_selection.get('selected_label', norm_selection.get('selected_method', norm_method)) | normalization_display_name }}**
+{%- if norm_selection.get('selected_score') is number %} with an AUTO score of **{{ '%.4f' | format(norm_selection.get('selected_score')) }}**{%- endif -%}
 {%- if norm_selection.get('selection_margin') is number %} and a score margin of **{{ norm_selection.get('selection_margin') | round(3) }}**{%- endif %}.
 
 {% if summary_tables.get('normalization_candidates') %}
-The candidate summary below reports the four primary AUTO selection components. The detailed trustworthiness, rank-preservation, and scale-preservation values remain in `Report_Input.json` and in the normalization dashboard.
+The table lists candidates by descending AUTO score and includes the four component scores before weighting. Technical scores range from 0 to 1 with 0.5 as neutral. {% if norm_selection.get('sample_structure_max') == 1.0 %}Study-sample preservation uses the same 0 to 1 scale across correction, imputation and normalization. A score of 1 indicates full preservation.{% elif norm_selection.get('qc_rle_reference') == 'heldout_same_material' %}The study sample component in this run ranges from 0 to 0.5, with 0.5 for full preservation.{% endif %} {% if norm_selection.get('qc_rle_reference') == 'heldout_same_material' %}The weighted loss from full preservation appears in `Normalization_Candidate_Diagnostics.csv` as `sample_structure_penalty`.{% endif %}
 
 Table: Normalization Candidate Comparison
 {{ summary_tables.get('normalization_candidates', '') }}
@@ -327,10 +411,14 @@ To mitigate analytical baseline fluctuations across the injection sequence, the 
 {% if is_auto_norm %}
 The normalization dashboard summarizes the automatic method ranking through a weighted score-contribution panel and then visualizes the diagnostic evidence supporting the selected method.
 {%- else %}
-Because a fixed normalization method was specified, no candidate-ranking score panel was generated. The normalization dashboard instead reports the same QC and sample structure diagnostics for the applied method.
+The normalization dashboard shows the QC and sample structure diagnostics supported by the data for the configured method.
 {% endif %}
 
-Specifically, {% if is_auto_norm %}QC RLE alignment{% else %}QC relative log expression (RLE) alignment{% endif %} is evaluated using the median RLE center offset and RLE spread; QC variance stabilization is evaluated from the dependence between feature-wise mean QC log2 intensity and robust QC dispersion; QC structure distance improvement is assessed through distance-to-pooled-QC-centroid and QC-QC pairwise-distance changes; and sample structure preservation is monitored using actual-sample neighborhood trustworthiness together with distance-rank and distance-scale preservation diagnostics.
+{% if is_auto_norm and norm_selection.get('candidate_results') and 'heldout_qc_rle_center_offset_after' in norm_selection.candidate_results[0] %}
+QC RLE alignment uses reference spectra from other folds of the same QC material. QC repeatability gives three times as much weight to dispersion across injections as to its association with intensity. QC compactness measures per-feature distances to the QC center and between QC pairs on a common input scale. Each technical component is calibrated against log-only using a fixed scale. The candidate table also shows the weighted penalty for changes in study-sample structure.
+{% else %}
+QC RLE alignment is summarized by center offset and spread. QC variance diagnostics show repeat dispersion and its association with intensity. QC compactness is assessed through QC-to-center and QC-to-QC distances. Study-sample retention is assessed through neighborhood, distance-rank and distance-scale preservation.
+{% endif %}
 
 {%- set suffix = norm_method -%}
 {%- if is_log and suffix | upper not in ['VSN', 'ROBUST_LOG_ONLY'] -%}
@@ -340,7 +428,24 @@ Specifically, {% if is_auto_norm %}QC RLE alignment{% else %}QC relative log exp
     {%- set suffix = suffix ~ '_R' -%}
 {%- endif %}
 
-![**Normalization Dashboard**](../06_Normalized_Data/Normalization_Dashboard_{{ suffix }}.svg){.full-width-image}
+![**{% if is_auto_norm %}AUTO selection for normalization ({{ norm_selection.get('selected_label', norm_method) | normalization_display_name }}){% else %}Normalization with {{ norm_method }}{% endif %}**](../06_Normalized_Data/Normalization_Dashboard_{{ suffix }}.svg){.full-width-image}
+{% endif %}
+
+{% if asset_manifest.get('weight_sensitivity') %}
+### 1.7 AUTO weight sensitivity
+
+{% include 'weight_sensitivity_table.md.j2' %}
+{% for item in asset_manifest.weight_sensitivity if item.figure %}
+![{{ item.stage | capitalize }} weight sensitivity]({{ item.figure }}){.full-width-image}
+
+{% endfor %}
+{% endif %}
+
+{% if asset_manifest.get('mask_sensitivity') %}
+### Sensitivity to the imputation mask
+
+{% include 'mask_sensitivity.md.j2' %}
+{% endif %}
 
 ## 2. Global Data Quality Assessment
 

@@ -45,11 +45,18 @@ def _numba_gaussian_kde(
 def robust_log2_transform(df: pd.DataFrame) -> pd.DataFrame:
     """Perform log2 transform with LOD offset (half of min positive)."""
     out_df = df.copy()
+    offset = 0.0
     if (out_df <= 0).any().any():
         min_pos = out_df[out_df > 0].min().min()
         offset = min_pos / 2.0
         out_df = out_df.clip(lower=offset)
-    return np.log2(out_df)
+    transformed = np.log2(out_df)
+    transformed.attrs.update(df.attrs)
+    transformed.attrs["log2_input_offset"] = float(offset)
+    transformed.attrs["log2_inverse"] = (
+        "2**x; clipped nonpositive inputs map to the recorded LOD floor"
+    )
+    return transformed
 
 
 def calc_auto_scaling(df: pd.DataFrame) -> pd.DataFrame:
@@ -88,22 +95,23 @@ def apply_feature_scaling(
 # =============================================================================
 # Statistical Similarity Metrics
 # =============================================================================
-def calc_jsd_similarity(
+def _jsd_density_grid(
     arr1: np.ndarray, arr2: np.ndarray, grid_points: int = 200
-) -> dict[str, float]:
-    """Calculate a stable Jensen-Shannon distance between two distributions.
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return a shared grid and density estimates for JSD and its diagnostics.
 
     KDE bandwidths are bounded by the evaluation-grid resolution so constant
     or nearly constant vectors cannot collapse to an all-zero density. If a
     numerical backend still produces an invalid density, a shared-bin
-    histogram provides a deterministic degradation path.
+    histogram provides a deterministic degradation path. A single point
+    represents indistinguishable constant distributions.
     """
     a = np.asarray(arr1, dtype=float).ravel()
     b = np.asarray(arr2, dtype=float).ravel()
     a = a[np.isfinite(a)]
     b = b[np.isfinite(b)]
     if len(a) == 0 or len(b) == 0:
-        return {"jsd": float("nan")}
+        return np.empty(0), np.empty(0), np.empty(0)
 
     grid_points = max(2, int(grid_points))
     lower = float(min(a.min(), b.min()))
@@ -112,7 +120,7 @@ def calc_jsd_similarity(
     numeric_tol = np.sqrt(np.finfo(float).eps) * value_scale
 
     if upper - lower <= numeric_tol:
-        return {"jsd": 0.0}
+        return np.array([lower]), np.ones(1), np.ones(1)
 
     grid = np.linspace(lower, upper, grid_points)
     bandwidth_floor = max(
@@ -147,11 +155,23 @@ def calc_jsd_similarity(
         edges = np.linspace(lower, upper, grid_points + 1)
         p, _ = np.histogram(a, bins=edges)
         q, _ = np.histogram(b, bins=edges)
+        grid = (edges[:-1] + edges[1:]) / 2
         p = p.astype(float)
         q = q.astype(float)
-        p_sum = float(np.sum(p))
-        q_sum = float(np.sum(q))
+    return grid, p, q
 
+
+def calc_jsd_similarity(
+    arr1: np.ndarray, arr2: np.ndarray, grid_points: int = 200
+) -> dict[str, float]:
+    """Calculate a stable Jensen-Shannon distance between two distributions."""
+    grid, p, q = _jsd_density_grid(arr1, arr2, grid_points)
+    if grid.size == 0:
+        return {"jsd": float("nan")}
+    if grid.size == 1:
+        return {"jsd": 0.0}
+    p_sum = float(np.sum(p))
+    q_sum = float(np.sum(q))
     if p_sum <= 0.0 or q_sum <= 0.0:
         logger.warning(
             "Jensen-Shannon distance is undefined because both KDE and "

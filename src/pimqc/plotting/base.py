@@ -7,7 +7,6 @@ all scientific inputs arrive through processor-free ``PlotPayload`` objects.
 """
 
 import io
-import os
 import re
 import itertools
 from typing import Optional, Union
@@ -78,14 +77,16 @@ class BasePlotter:
 
     def __init__(
         self,
-        payload: PlotPayload,
+        payload: PlotPayload | None = None,
         save_format: Optional[Union[str, list, tuple]] = None,
         display_format: Optional[str] = None,
     ) -> None:
         """Initialize the plotter from one explicit plot payload.
 
         Args:
-            payload: Processor-free matrices and resolved plot context.
+            payload: Processor-free matrices and resolved plot context. Omit
+                for exporting score-only Matplotlib dashboards that do not
+                consume a dataset (for example frozen weight sensitivity).
             save_format: Optional output format or sequence of formats.
             display_format: Optional notebook display format.
         """
@@ -101,6 +102,13 @@ class BasePlotter:
             ],
         ]
 
+        self.default_save_fmt = save_format or self.FIG_SAVE_FORMAT
+        self.default_display_fmt = display_format or self.FIG_DISPLAY_FORMAT
+        if payload is None:
+            # Figure export/display only needs fonts and format preferences.
+            # Do not fabricate a dataset just to reuse the shared lifecycle.
+            self.payload = None
+            return
         if not isinstance(payload, PlotPayload):
             raise TypeError("Plotters require a PlotPayload instance.")
 
@@ -109,8 +117,6 @@ class BasePlotter:
         self.obj = payload.primary_data
         self.attrs = payload.attrs
         self.params = self.attrs
-        self.default_save_fmt = save_format or self.FIG_SAVE_FORMAT
-        self.default_display_fmt = display_format or self.FIG_DISPLAY_FORMAT
 
         # Resolve standard column names from the already parsed attrs mapping.
         self.st_col = self.attrs.get("sample_type", "Sample Type")
@@ -449,8 +455,11 @@ class BasePlotter:
             title_fontsize=title_fontsize,
         )
         ax.tick_params(
-            axis="both", labelsize=tick_fontsize,
-            pad=1.0, length=2.0, width=0.6,
+            axis="both",
+            labelsize=tick_fontsize,
+            pad=1.0,
+            length=2.0,
+            width=0.6,
         )
         for label in [ax.xaxis.get_offset_text(), ax.yaxis.get_offset_text()]:
             label.set_fontsize(tick_fontsize)
@@ -1043,12 +1052,14 @@ class BasePlotter:
             factor = max(0.5, min(1.5, 1.0 + error / span))
             for ax in bricks:
                 pos = ax.get_position()
-                ax.set_position([
-                    left + (pos.x0 - left) * factor,
-                    pos.y0,
-                    pos.width * factor,
-                    pos.height,
-                ])
+                ax.set_position(
+                    [
+                        left + (pos.x0 - left) * factor,
+                        pos.y0,
+                        pos.width * factor,
+                        pos.height,
+                    ]
+                )
             # Patchwork restores these positions whenever savefig is called.
             dashboard.set_originalpositions()
         return dashboard
@@ -1078,6 +1089,66 @@ class BasePlotter:
             kwargs["pad_inches"] = 0
         dashboard.savefig(destination, **kwargs)
 
+    @staticmethod
+    def _display_preview(
+        data: bytes, fmt: str, width: int | str | None
+    ) -> None:
+        """Display SVG or PNG data using the shared notebook width policy."""
+        from IPython.display import HTML, Image, display
+
+        if fmt == "png":
+            display(Image(data=data, width=width))
+            return
+
+        css_width = f"{width}px" if isinstance(width, int) else width or "100%"
+        svg = data.decode("utf-8")
+        for attribute, value in (("width", "100%"), ("height", "auto")):
+            svg = re.sub(
+                rf'(<svg[^>]*?\s){attribute}="[^"]+"',
+                rf'\g<1>{attribute}="{value}"',
+                svg,
+                count=1,
+            )
+        style = (
+            f"width:{css_width};max-width:100%;height:auto;"
+            "background-color:white"
+        )
+        display(HTML(f'<div style="{style}">{svg}</div>'))
+
+    @classmethod
+    def preview_saved_dashboard(
+        cls,
+        svg_path: str | Path,
+        *,
+        width: int | str = pu.DEFAULT_DASHBOARD_DISPLAY_WIDTH,
+        display_format: str | None = None,
+    ) -> None:
+        """Preview an exported dashboard in a notebook, reusing its vector
+        file.
+        """
+        if not is_jupyter():
+            return
+        fmt = (display_format or cls.FIG_DISPLAY_FORMAT).lower()
+        svg = Path(svg_path).read_bytes()
+        if fmt == "png":
+            try:
+                import cairosvg
+
+                png = cairosvg.svg2png(
+                    bytestring=svg,
+                    dpi=cls.JUPYTER_PNG_DPI,
+                    background_color="white",
+                )
+            except (ImportError, OSError) as exc:
+                logger.warning(
+                    "PNG preview unavailable ({}). Displaying the saved SVG.",
+                    exc,
+                )
+            else:
+                cls._display_preview(png, fmt, width)
+                return
+        cls._display_preview(svg, "svg", width)
+
     def _render_jupyter_display(
         self,
         obj: object,
@@ -1086,148 +1157,38 @@ class BasePlotter:
         width: Optional[Union[int, str]] = "60%",
         transparent: bool = False,
     ) -> None:
-        """
-        Render plots within a Jupyter Notebook with explicit format control.
-
-        Handles architectural discrepancies between Matplotlib and Patchworklib.
-        SVG outputs utilize HTML wrapping for responsive CSS width control.
-        PNG outputs revert to native IPython Image rendering to guarantee
-        compatibility with native IDE image toolbars (e.g., VS Code copy/save),
-        while injecting a solid white background to prevent dark-mode blending.
-
-        Args:
-        obj (Any): The figure or patchwork composite object to display.
-        is_patchwork (bool): True if the object is from patchworklib.
-        display_format (str): Inline format, strictly 'svg' or 'png'.
-        width (Optional[Union[int, str]]): Target CSS display width (SVG only).
-        transparent (bool): Active alpha transparency indicator.
-
-        """
-        from IPython.display import HTML, Image, display
+        """Render an in-memory Matplotlib or patchwork figure for Jupyter."""
         import tempfile
-        import re
 
-        display_fmt = display_format.lower()
-        if display_fmt not in ["svg", "png"]:
+        fmt = display_format.lower()
+        if fmt not in {"svg", "png"}:
             logger.warning(
-                f"Unsupported display format: '{display_format}'. "
-                "Defaulting to 'svg'."
+                "Unsupported display format '{}'. Displaying SVG.", fmt
             )
-            display_fmt = "svg"
-
-        # Resolve CSS width explicitly (applies only to SVG HTML wrapper)
-        w_css = (
-            f"{width}px"
-            if isinstance(width, int)
-            else (width if width else "100%")
-        )
-
-        # Define consistent HTML container style for responsive SVG rendering
-        container_style = (
-            f"width:{w_css}; max-width:100%; margin: 0; "
-            f"height:auto; background-color: white;"
-        )
-
+            fmt = "svg"
+        kwargs = {"transparent": transparent}
+        if fmt == "png":
+            kwargs.update(
+                transparent=False, facecolor="white", dpi=self.JUPYTER_PNG_DPI
+            )
         if is_patchwork:
-            # Isolate Patchworklib rendering in a runtime work directory.
             with tempfile.TemporaryDirectory() as tmpdir:
-                tmp_path = os.path.join(tmpdir, f"preview.{display_fmt}")
-
-                if display_fmt == "svg":
+                path = Path(tmpdir) / f"preview.{fmt}"
+                if fmt == "svg":
                     self._prepare_open_figures_for_vector_export()
-                    # Maintain SVG transparency for HTML rendering
-                    self._save_patchwork(
-                        obj, tmp_path, transparent=transparent
-                    )
-                    self._clean_svg_fonts_for_ai(
-                        tmp_path, target_font=self._svg_font_family_stack()
-                    )
-
-                    with open(tmp_path, "r", encoding="utf-8") as f:
-                        raw_svg = f.read()
-
-                    # Inject flexible responsiveness mappers
-                    preview_svg = re.sub(
-                        r'(<svg[^>]*?\s)width="[^"]+"',
-                        r'\1width="100%"',
-                        raw_svg,
-                        count=1,
-                    )
-                    preview_svg = re.sub(
-                        r'(<svg[^>]*?\s)height="[^"]+"',
-                        r'\1height="auto"',
-                        preview_svg,
-                        count=1,
-                    )
-
-                    display(
-                        HTML(
-                            f'<div style="{container_style}">'
-                            f"{preview_svg}</div>"
-                        )
-                    )
-
-                elif display_fmt == "png":
-                    # Force white background and opaque rendering for the
-                    # runtime
-                    # preview image to ensure visibility in dark-themed IDEs
-                    self._save_patchwork(
-                        obj,
-                        tmp_path,
-                        transparent=False,
-                        facecolor="white",
-                        dpi=self.JUPYTER_PNG_DPI,
-                    )
-                    with open(tmp_path, "rb") as f:
-                        img_data = f.read()
-
-                    # Output raw image MIME type to activate native VS Code
-                    # toolbars
-                    display(Image(data=img_data, width=width))
-
+                self._save_patchwork(obj, str(path), **kwargs)
+                data = path.read_bytes()
         else:
-            # Native matplotlib figure pipeline via raw BytesIO memory buffers
-            buf = io.BytesIO()
-            if display_fmt == "svg":
+            buffer = io.BytesIO()
+            if fmt == "svg":
                 self._prepare_figure_for_vector_export(obj)
-                obj.savefig(buf, format="svg", transparent=transparent)
-                svg_data = buf.getvalue().decode("utf-8")
-                svg_data = self._clean_svg_fonts_for_ai(
-                    svg_data, target_font=self._svg_font_family_stack()
-                )
-
-                svg_data = re.sub(
-                    r'(<svg[^>]*?\s)width="[^"]+"',
-                    r'\1width="100%"',
-                    svg_data,
-                    count=1,
-                )
-                svg_data = re.sub(
-                    r'(<svg[^>]*?\s)height="[^"]+"',
-                    r'\1height="auto"',
-                    svg_data,
-                    count=1,
-                )
-
-                display(
-                    HTML(f'<div style="{container_style}">{svg_data}</div>')
-                )
-
-            elif display_fmt == "png":
-                dpi_setting = self.JUPYTER_PNG_DPI
-
-                # Force white background for memory stream
-                obj.savefig(
-                    buf,
-                    format="png",
-                    transparent=False,
-                    facecolor="white",
-                    dpi=dpi_setting,
-                )
-                img_data = buf.getvalue()
-
-                # Output raw image MIME type to activate native VS Code toolbars
-                display(Image(data=img_data, width=width))
+            obj.savefig(buffer, format=fmt, **kwargs)
+            data = buffer.getvalue()
+        if fmt == "svg":
+            data = self._clean_svg_fonts_for_ai(
+                data.decode("utf-8"), target_font=self._svg_font_family_stack()
+            ).encode("utf-8")
+        self._display_preview(data, fmt, width)
 
     @staticmethod
     def _dashboard_grid_shape(obj: object) -> tuple[int, int]:
@@ -1450,9 +1411,7 @@ class BasePlotter:
                 clean_fmt = fmt.lower().strip(".")
                 out_path = f"{base_path}.{clean_fmt}"
 
-                self._save_patchwork(
-                    pw_obj, out_path, transparent=transparent
-                )
+                self._save_patchwork(pw_obj, out_path, transparent=transparent)
 
                 if clean_fmt == "svg":
                     self._clean_svg_fonts_for_ai(

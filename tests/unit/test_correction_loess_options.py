@@ -31,8 +31,8 @@ def test_default_numba_loess_is_explicit_degree_one() -> None:
     np.testing.assert_allclose(default, explicit, rtol=0.0, atol=0.0)
 
 
-def test_span_selection_uses_grid_and_falls_back_below_minimum_qcs() -> None:
-    """Confirm QC-only span selection has a deterministic fallback."""
+def test_span_selection_uses_continuous_gcv_and_requires_four_qcs() -> None:
+    """Legacy grid/seed arguments no longer alter trace-based GCV selection."""
     x = np.arange(1.0, 10.0)
     y = 10.0 + x + 0.1 * x * x
     grid = (0.3, 0.5, 0.7)
@@ -49,8 +49,8 @@ def test_span_selection_uses_grid_and_falls_back_below_minimum_qcs() -> None:
         random_state=DEFAULT_RANDOM_SEED,
     )
     fallback = _select_loess_span_oof(
-        x[:6],
-        y[:6],
+        x[:3],
+        y[:3],
         grid,
         max_iter=0,
         degree=2,
@@ -60,7 +60,7 @@ def test_span_selection_uses_grid_and_falls_back_below_minimum_qcs() -> None:
         random_state=DEFAULT_RANDOM_SEED,
     )
 
-    assert selected in grid
+    assert 0.05 <= selected <= 0.95
     assert fallback == 0.5
 
 
@@ -90,6 +90,7 @@ def test_nonrobust_qc_rlsc_retains_legacy_degree_and_span_options() -> None:
             batch_array=np.repeat("batch_1", len(orders)),
             qc_mask=qc_mask,
             order_array=orders,
+            fold_ids=np.where(qc_mask, np.arange(len(orders)) % 3, -1),
         )
         full, oof = stages["Intra-batch corrected"]
         assert full.shape == data.shape == oof.shape

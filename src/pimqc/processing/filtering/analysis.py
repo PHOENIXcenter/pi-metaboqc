@@ -17,7 +17,12 @@ from typing import Dict, Any, Optional
 
 from ...runtime import log_execution_time
 from ...core import DatasetProcessor, MetaboDataset
-from ...core.routes import R_ROUTE, S_ROUTE, routes_from_metadata
+from ...core.routes import (
+    R_ROUTE,
+    S_ROUTE,
+    normalize_route_labels,
+    routes_from_metadata,
+)
 from ...config import resolve_stage_config
 from ...plotting.payloads import FilteringPlotPayload, snapshot_dataset
 from ..audit import (
@@ -38,8 +43,17 @@ class FeatureFilter(DatasetProcessor):
 
     _RUNTIME_CONFIG_KEYS = frozenset(
         {
+            "joint_test_routing",
+            "rescued_qc_rsd_policy",
+            "missingness_diagnostics",
+            "missingness_diagnostic_profile",
+            "missingness_diagnostic_references",
+            "missingness_diagnostic_min_observed",
+            "missingness_diagnostic_ks_sim",
+            "missingness_diagnostic_permutations",
             "sample_mv_tol",
             "mv_global_tol",
+            "batch_absence_policy",
             "mv_group_tol",
             "mv_qc_tol",
             "mnar_group_mv_tol",
@@ -83,6 +97,15 @@ class FeatureFilter(DatasetProcessor):
         mnar_intensity_pct: Optional[float] = None,
         qc_rsd_tol: Optional[float] = None,
         blank_qc_ratio_tol: Optional[float] = None,
+        missingness_diagnostics: Optional[bool] = None,
+        missingness_diagnostic_profile: Optional[str] = None,
+        missingness_diagnostic_references: Optional[list[dict]] = None,
+        missingness_diagnostic_min_observed: Optional[int] = None,
+        missingness_diagnostic_ks_sim: Optional[int] = None,
+        missingness_diagnostic_permutations: Optional[int] = None,
+        joint_test_routing: Optional[bool] = None,
+        rescued_qc_rsd_policy: Optional[str] = None,
+        batch_absence_policy: Optional[str] = None,
     ) -> None:
         """Initialize the filtering engine with QC enforcement.
 
@@ -91,6 +114,8 @@ class FeatureFilter(DatasetProcessor):
             pipeline_params: Global configuration dictionary from TOML.
             sample_mv_tol: Max missing rate for sample removal.
             mv_global_tol: Max missing rate across all retained samples.
+            batch_absence_policy: Flag or exclude features absent across both
+                analytical roles in at least one evaluable batch.
             mv_group_tol: Base missing rate tolerance within bio groups.
             mv_qc_tol: Base missing rate tolerance in QC samples.
             mnar_group_mv_tol: Legacy name for the S-route group threshold.
@@ -106,8 +131,16 @@ class FeatureFilter(DatasetProcessor):
             pipeline_params,
             "FeatureFilter",
             {
+                "joint_test_routing": False,
+                "missingness_diagnostics": False,
+                "missingness_diagnostic_profile": "independent_reference",
+                "missingness_diagnostic_references": [],
+                "missingness_diagnostic_min_observed": 8,
+                "missingness_diagnostic_ks_sim": 100,
+                "missingness_diagnostic_permutations": 1000,
                 "sample_mv_tol": 0.5,
                 "mv_global_tol": 0.7,
+                "batch_absence_policy": "flag",
                 "mv_group_tol": 0.5,
                 "mv_qc_tol": 0.3,
                 "mnar_group_mv_tol": 0.8,
@@ -117,8 +150,25 @@ class FeatureFilter(DatasetProcessor):
                 "blank_qc_ratio_tol": 0.2,
             },
             {
+                "joint_test_routing": joint_test_routing,
+                "rescued_qc_rsd_policy": rescued_qc_rsd_policy,
+                "missingness_diagnostics": missingness_diagnostics,
+                "missingness_diagnostic_profile": (
+                    missingness_diagnostic_profile
+                ),
+                "missingness_diagnostic_references": (
+                    missingness_diagnostic_references
+                ),
+                "missingness_diagnostic_min_observed": (
+                    missingness_diagnostic_min_observed
+                ),
+                "missingness_diagnostic_ks_sim": missingness_diagnostic_ks_sim,
+                "missingness_diagnostic_permutations": (
+                    missingness_diagnostic_permutations
+                ),
                 "sample_mv_tol": sample_mv_tol,
                 "mv_global_tol": mv_global_tol,
+                "batch_absence_policy": batch_absence_policy,
                 "mv_group_tol": mv_group_tol,
                 "mv_qc_tol": mv_qc_tol,
                 "mnar_group_mv_tol": mnar_group_mv_tol,
@@ -191,6 +241,7 @@ class FeatureFilter(DatasetProcessor):
                     self.dataset.schema.sample_id
                 ),
                 "Sample_Type": check_types,
+                "Batch": sample_mv_rates.index.get_level_values(batch),
                 "MV_Rate_Pct": sample_mv_rates.values * 100,
                 "Status": np.where(bad_mask, "Dropped", "Retained"),
             }
@@ -264,14 +315,25 @@ class FeatureFilter(DatasetProcessor):
     # =========================================================================
 
     def _get_valid_bio_groups(self) -> list[object]:
-        """Extract valid biological group names from the column index."""
+        """Extract biological group names from actual samples only."""
         bio_group = self.config.get("bio_group", "Bio Group")
         sample_dict = self.config.get("sample_dict", {})
         qc_label = sample_dict.get("QC sample", "QC")
+        role = self.config.get("sample_type", "Sample Type")
 
         valid_bio_groups = []
-        if bio_group in self.frame.columns.names:
-            raw_groups = self.frame.columns.get_level_values(bio_group).unique()
+        if (
+            bio_group in self.frame.columns.names
+            and role in self.frame.columns.names
+        ):
+            subjects = self.frame.columns.get_level_values(
+                role
+            ) == sample_dict.get("Actual sample", "Sample")
+            raw_groups = (
+                self.frame.columns[subjects]
+                .get_level_values(bio_group)
+                .unique()
+            )
             for group in raw_groups:
                 if pd.isna(group):
                     continue
@@ -284,6 +346,107 @@ class FeatureFilter(DatasetProcessor):
                 valid_bio_groups.append(group)
         return valid_bio_groups
 
+    def _subject_group_rates(self, valid_groups: list[object]) -> pd.DataFrame:
+        """Return within-group Subject missing fractions for all input
+        features.
+        """
+        if not valid_groups:
+            return pd.DataFrame(index=self.frame.index)
+        role = self.config.get("sample_type", "Sample Type")
+        groups = self.config.get("bio_group", "Bio Group")
+        subject_label = self.config.get("sample_dict", {}).get(
+            "Actual sample", "Sample"
+        )
+        subject = self.frame.loc[
+            :, self.frame.columns.get_level_values(role) == subject_label
+        ]
+        rates = subject.isna().T.groupby(level=groups, observed=True).mean().T
+        return rates.loc[:, valid_groups]
+
+    def _record_batch_detection(self) -> None:
+        """Count detections against post-sample-filter QC and Subject
+        denominators.
+        """
+        schema = self.dataset.schema
+        batches = self.frame.columns.get_level_values(schema.batch)
+        roles = self.frame.columns.get_level_values(schema.sample_type)
+        sample_tracking = self.stats.get("sample_tracking", pd.DataFrame())
+        # The sample audit also identifies batches whose analytical injections
+        # were all dropped. Their zero denominator cannot reject a feature.
+        batch_names = batches.unique()
+        if "Batch" in sample_tracking:
+            batch_names = batch_names.union(
+                sample_tracking["Batch"].unique(), sort=False
+            )
+
+        fields = {}
+        absent = [[] for _ in range(len(self.frame))]
+        evidence = []
+        unevaluable = []
+        for batch in batch_names.dropna():
+            in_batch = batches == batch
+            detected = np.zeros(len(self.frame), dtype=int)
+            total = 0
+            for label, role in (
+                ("QC", schema.roles.qc),
+                ("Subject", schema.roles.actual),
+            ):
+                columns = in_batch & (roles == role)
+                count = int(columns.sum())
+                hits = (
+                    np.isfinite(self.frame.loc[:, columns])
+                    .sum(axis=1)
+                    .to_numpy(dtype=int)
+                )
+                fields[f"Batch_{label}_Detected[{batch}]"] = hits
+                fields[f"Batch_{label}_N[{batch}]"] = count
+                detected += hits
+                total += count
+            if total:
+                qc_total = fields[f"Batch_QC_N[{batch}]"]
+                study_total = fields[f"Batch_Subject_N[{batch}]"]
+                action = (
+                    "Excluded"
+                    if self.config["batch_absence_policy"] == "exclude"
+                    else "Flagged"
+                )
+                for row in np.flatnonzero(detected == 0):
+                    absent[row].append(str(batch))
+                    evidence.append(
+                        (
+                            self.frame.index[row],
+                            batch,
+                            f"0/{qc_total}",
+                            f"0/{study_total}",
+                            action,
+                        )
+                    )
+            else:
+                unevaluable.append(str(batch))
+        self.stats["unevaluable_batches"] = unevaluable
+        self.stats["batch_absence_evidence"] = pd.DataFrame(
+            evidence,
+            columns=[
+                "Feature_ID",
+                "Batch",
+                "QC detected / retained",
+                "Study detected / retained",
+                "Batch gate decision",
+            ],
+        )
+        missing = np.fromiter(
+            (bool(names) for names in absent), dtype=bool, count=len(absent)
+        )
+        fields["Zero_Detection_Batches"] = [";".join(names) for names in absent]
+        fields["Batch_Absence_Flag"] = missing
+        fields["Batch_Absence_Policy"] = self.config["batch_absence_policy"]
+        fields["Batch_Absence_Excluded"] = missing & (
+            self.config["batch_absence_policy"] == "exclude"
+        )
+        self.stats["batch_detection"] = pd.DataFrame(
+            fields, index=self.frame.index
+        )
+
     def classify_missing_types(self) -> tuple[pd.Index, pd.Index, pd.Index]:
         """Compatibility alias for operational route assignment."""
         return self.classify_imputation_routes()
@@ -294,9 +457,13 @@ class FeatureFilter(DatasetProcessor):
         Detection patterns, group information and QC intensity determine the
         routes. They do not infer statistical missingness mechanisms.
         """
+        self._record_batch_detection()
         total_missing = self.frame.isna().sum().sum()
         empty_idx = self.frame.index[:0]
-        if total_missing == 0:
+        excluded_for_absence = self.stats["batch_detection"][
+            "Batch_Absence_Excluded"
+        ]
+        if total_missing == 0 and not excluded_for_absence.any():
             logger.info(
                 "No missing values detected. Imputation routing is "
                 "not required."
@@ -317,7 +484,6 @@ class FeatureFilter(DatasetProcessor):
             return empty_idx, empty_idx, empty_idx
 
         try:
-            bio_group = self.config.get("bio_group", "Bio Group")
             sample_type = self.config.get("sample_type", "Sample Type")
             sample_dict = self.config.get("sample_dict", {})
             qc_label = sample_dict.get("QC sample", "QC")
@@ -347,13 +513,11 @@ class FeatureFilter(DatasetProcessor):
             ):
                 global_mv_rate = self.frame.isna().mean(axis=1)
             cond_global_valid = global_mv_rate <= mv_global_tol
+            cond_global_valid &= ~excluded_for_absence
 
             # Group Rescue (Tier 1 - Optimal)
             if valid_bio_groups:
-                na_rate_group = (
-                    self.frame.isna().T.groupby(level=bio_group).mean().T
-                )
-                na_rate_valid = na_rate_group[valid_bio_groups]
+                na_rate_valid = self._subject_group_rates(valid_bio_groups)
                 cond_group_mnar = (na_rate_valid >= mnar_group_mv_tol).any(
                     axis=1
                 ) & (na_rate_valid <= mv_group_tol).any(axis=1)
@@ -488,13 +652,13 @@ class FeatureFilter(DatasetProcessor):
             )
         self.stats["mv_global_series"] = self.frame.isna().mean(axis=1)
 
-        if valid_groups:
-            bio_group = self.config.get("bio_group", "Bio Group")
-            group_na = self.frame.isna().T.groupby(level=bio_group).mean().T
-            self.stats["mv_group_df"] = group_na[valid_groups]
+        self.stats["mv_group_df"] = self._subject_group_rates(valid_groups)
 
         missing_value_count = int(self.frame.isna().sum().sum())
-        missing_values_detected = missing_value_count > 0
+        idx_mar, idx_mnar, idx_dropped = self.classify_imputation_routes()
+        missing_values_detected = (
+            missing_value_count > 0 or not idx_dropped.empty
+        )
         feature_filter_status = (
             "completed" if missing_values_detected else "skipped"
         )
@@ -515,7 +679,6 @@ class FeatureFilter(DatasetProcessor):
         )
 
         if missing_values_detected:
-            idx_mar, idx_mnar, idx_dropped = self.classify_imputation_routes()
             retained_idx = idx_mar.union(idx_mnar)
             df_final = self.frame.loc[retained_idx].copy(deep=True)
 
@@ -557,6 +720,10 @@ class FeatureFilter(DatasetProcessor):
             )
 
         feature_counts["post_stage1"] = len(retained_idx)
+        # Quality screening still needs a route when there is nothing to impute.
+        quality_routes = pd.Series(R_ROUTE, index=retained_idx, dtype=object)
+        quality_routes.loc[idx_mnar] = S_ROUTE
+        feature_metadata["quality_route"] = quality_routes
         df_tracking = self._generate_s1_tracking_table(
             qc_mask,
             idx_mar,
@@ -564,6 +731,113 @@ class FeatureFilter(DatasetProcessor):
             idx_dropped,
             skipped=not missing_values_detected,
         )
+        df_tracking = df_tracking.join(
+            self.stats.pop("batch_detection"), validate="one_to_one"
+        )
+        absent = df_tracking["Batch_Absence_Excluded"]
+        df_tracking.loc[absent, "Reference_Basis"] = (
+            "QC and study samples both undetected in "
+            + df_tracking.loc[absent, "Zero_Detection_Batches"]
+        )
+        df_tracking["quality_route"] = quality_routes.reindex(
+            df_tracking.index, fill_value="INVALID"
+        )
+        self.stats.pop("missingness_distribution_diagnostics", None)
+        self.stats.pop("subject_test_summary", None)
+        joint = self.config.get("joint_test_routing", False)
+        profile = (
+            "metabimpute_legacy"
+            if joint
+            else self.config["missingness_diagnostic_profile"]
+        )
+        df_tracking["joint_test_routing"] = joint
+        from .missingness_diagnostics import SUBJECT_TEST_GROUPS
+
+        subjects = self.actual_data
+        subject_complete = np.isfinite(subjects).all(axis=1) & (
+            subjects.shape[1] > 0
+        )
+        df_tracking["subject_test_group"] = pd.Categorical(
+            np.where(
+                subject_complete.reindex(df_tracking.index),
+                "subject_complete",
+                "undetermined",
+            ),
+            categories=SUBJECT_TEST_GROUPS,
+        )
+        if joint or self.config["missingness_diagnostics"]:
+            from .missingness_diagnostics import (
+                missingness_distribution_diagnostics,
+                subject_evidence_summary,
+                subject_test_counts,
+            )
+
+            routes = pd.Series("excluded", index=self.frame.index)
+            routes.loc[idx_mar] = R_ROUTE
+            routes.loc[idx_mnar] = S_ROUTE
+            if not missing_values_detected:
+                routes[:] = "not_required"
+            diagnostics = missingness_distribution_diagnostics(
+                self.frame,
+                {**self.config, "missingness_diagnostic_profile": profile},
+                routes,
+            )
+            self.stats["missingness_distribution_diagnostics"] = diagnostics
+            if not diagnostics.empty:
+                if profile == "metabimpute_legacy":
+                    summary = subject_evidence_summary(diagnostics)
+                    df_tracking = df_tracking.drop(
+                        columns="subject_test_group"
+                    ).join(summary, validate="one_to_one")
+                    self.stats["subject_test_summary"] = subject_test_counts(
+                        df_tracking
+                    )
+                for status in (
+                    "ok",
+                    "reference_required",
+                    "failed",
+                    "insufficient_evidence",
+                    "calibration_required",
+                    "not_applicable",
+                ):
+                    counts = (
+                        diagnostics.loc[diagnostics["status"].eq(status)]
+                        .groupby("feature")
+                        .size()
+                    )
+                    df_tracking[f"Distribution_{status}_count"] = (
+                        counts.reindex(df_tracking.index, fill_value=0).astype(
+                            int
+                        )
+                    )
+        # Refresh evidence even if this input already passed through a filter.
+        feature_metadata["joint_test_routing"] = joint
+        feature_metadata["subject_test_group"] = df_tracking[
+            "subject_test_group"
+        ].reindex(retained_idx)
+        evidence_defaults = {
+            "Subject_Missingness_Evidence": "not_evaluated",
+            "Subject_Mechanism_Hypothesis": "undetermined",
+            "Subject_Prescreen": None,
+        }
+        for test in ("KS", "Cucconi"):
+            for field in (
+                "status",
+                "reason",
+                "statistic",
+                "p_value",
+                "q_bh",
+                "package_label",
+                "package_label_source",
+            ):
+                evidence_defaults[f"Subject_{test}_{field}"] = None
+        for column, default in evidence_defaults.items():
+            if column in df_tracking:
+                feature_metadata[column] = df_tracking[column].reindex(
+                    retained_idx
+                )
+            else:
+                feature_metadata[column] = default
         self.stats["stage1_tracking"] = df_tracking
 
         audit_tables = self._audit_snapshot()
@@ -604,6 +878,7 @@ class FeatureFilter(DatasetProcessor):
                     audit_tables=audit_tables,
                     sample_mv_tolerance=sample_mv_tolerance,
                     active_base_tolerance=active_tolerance,
+                    global_mv_tolerance=self.config.get("mv_global_tol", 0.7),
                     mnar_group_mv_tolerance=self.config.get(
                         "mnar_group_mv_tol", 0.8
                     ),
@@ -641,7 +916,7 @@ class FeatureFilter(DatasetProcessor):
             output_dir,
             runtime_overrides=runtime_overrides,
             allowed_override_keys=self._RUNTIME_CONFIG_KEYS.difference(
-                {"qc_rsd_tol", "blank_qc_ratio_tol"}
+                {"qc_rsd_tol", "blank_qc_ratio_tol", "rescued_qc_rsd_policy"}
             ),
         )
         return runner.run()
@@ -668,6 +943,26 @@ class FeatureFilter(DatasetProcessor):
         else:
             qc_median = pd.Series(dtype=float)
 
+        roles = self.config.get("sample_dict", {})
+        types = self.frame.columns.get_level_values(self.config["sample_type"])
+        subject = self.frame.loc[
+            :, types == roles.get("Actual sample", "Sample")
+        ]
+        blank = self.frame.loc[:, types == roles.get("Blank sample", "Blank")]
+        subject_mv = subject.isna().mean(axis=1)
+        blank_mv = blank.isna().mean(axis=1)
+        group_key = self.config.get("bio_group", "Bio Group")
+        subject_group_mv = group_df
+        group_sizes = (
+            subject.columns.get_level_values(group_key).value_counts()
+            if group_key in subject.columns.names
+            else pd.Series(dtype=int)
+        )
+        subject_group_min = subject_group_mv.min(axis=1)
+        subject_group_max = subject_group_mv.max(axis=1)
+        qc_tol = self.config["mv_qc_tol"]
+        qc_low_intensity = qc_median.quantile(self.config["mnar_intensity_pct"])
+
         track_data = []
         for feat in self.frame.index:
             val_global = global_mv.get(feat, np.nan) * 100
@@ -681,6 +976,20 @@ class FeatureFilter(DatasetProcessor):
                 val_group_min = group_df.loc[feat].min() * 100
 
             val_intensity = qc_median.get(feat, np.nan)
+            patterns = []
+            if qc_mv.get(feat, np.nan) <= qc_tol:
+                patterns.append("QC_MV_WITHIN_TOL")
+            if (
+                subject_group_mv.shape[1] >= 2
+                and subject_group_min[feat] <= self.config["mv_group_tol"]
+                and subject_group_max[feat] >= self.config["mnar_group_mv_tol"]
+            ):
+                patterns.append("GROUP_CONTRAST")
+            if (
+                qc_mv.get(feat, np.nan) > self.config["mnar_qc_mv_tol"]
+                and val_intensity <= qc_low_intensity
+            ):
+                patterns.append("QC_LOW_INTENSITY_MISSING")
             log2_int = (
                 np.log2(val_intensity + 1)
                 if pd.notna(val_intensity)
@@ -718,6 +1027,18 @@ class FeatureFilter(DatasetProcessor):
                     "Feature_ID": feat,
                     "Global_MV_Pct": round(val_global, 2),
                     "QC_MV_Pct": round(val_qc, 2),
+                    "Subject_MV_Pct": round(subject_mv[feat] * 100, 2),
+                    "Blank_MV_Pct": round(blank_mv[feat] * 100, 2),
+                    "Min_Subject_Group_MV_Pct": round(
+                        subject_group_min[feat] * 100, 2
+                    ),
+                    "Max_Subject_Group_MV_Pct": round(
+                        subject_group_max[feat] * 100, 2
+                    ),
+                    "Detection_Patterns": ";".join(patterns)
+                    or "NO_OBSERVED_CORE_PATTERN",
+                    "Group_Rescue_Flag": bool(feat in idx_mnar_group),
+                    "QC_Rescue_Flag": bool(feat in idx_mnar_qc),
                     "Min_Group_MV_Pct": round(val_group_min, 2),
                     "Max_Group_MV_Pct": round(val_group_max, 2),
                     "Log2_Intensity": round(log2_int, 4),
@@ -728,9 +1049,14 @@ class FeatureFilter(DatasetProcessor):
             )
 
         df_tracking = pd.DataFrame(track_data).set_index("Feature_ID")
+        for group in subject_group_mv:
+            df_tracking[f"Subject_Group_MV_Pct[{group}]"] = (
+                100 * subject_group_mv[group]
+            ).round(2)
+            df_tracking[f"Subject_Group_N[{group}]"] = int(group_sizes[group])
         return df_tracking.sort_values(by="_sort").drop(columns=["_sort"])
 
-    @cached_property
+    @property
     def mv_filtering_metrics(self) -> Dict[str, Any]:
         """
         Extracts metrics from Stage-1 missing value filtering.
@@ -841,6 +1167,56 @@ class FeatureFilter(DatasetProcessor):
                 "retention_rate_pct": feature_retention_rate,
             },
         }
+        tracking = self.stats.get("stage1_tracking")
+        if isinstance(tracking, pd.DataFrame) and "quality_route" in tracking:
+            if "Batch_Absence_Flag" in tracking:
+                feature_metrics["batch_detection"] = {
+                    "policy": self.config["batch_absence_policy"],
+                    "flagged_features": int(
+                        tracking["Batch_Absence_Flag"].sum()
+                    ),
+                    "excluded_features": int(
+                        tracking["Batch_Absence_Excluded"].sum()
+                    ),
+                    "unevaluable_batches": self.stats.get(
+                        "unevaluable_batches", []
+                    ),
+                }
+            feature_metrics["quality_route_counts"] = (
+                tracking["quality_route"].value_counts().to_dict()
+            )
+        if (
+            isinstance(tracking, pd.DataFrame)
+            and "Subject_Missingness_Evidence" in tracking
+        ):
+            feature_metrics["subject_evidence_counts"] = (
+                tracking["Subject_Missingness_Evidence"]
+                .value_counts()
+                .to_dict()
+            )
+            feature_metrics["subject_evidence_profile"] = (
+                "metabimpute_legacy"
+                if self.config.get("joint_test_routing")
+                else self.config["missingness_diagnostic_profile"]
+            )
+        if (
+            isinstance(tracking, pd.DataFrame)
+            and "subject_test_group" in tracking
+        ):
+            feature_metrics["subject_test_group_counts"] = (
+                tracking["subject_test_group"].value_counts().to_dict()
+            )
+            feature_metrics["joint_test_routing"] = self.config.get(
+                "joint_test_routing", False
+            )
+            if "Subject_Prescreen" in tracking:
+                undetermined = tracking["subject_test_group"].eq("undetermined")
+                feature_metrics["undetermined_prescreen_counts"] = (
+                    tracking.loc[undetermined, "Subject_Prescreen"]
+                    .fillna("unavailable")
+                    .value_counts()
+                    .to_dict()
+                )
 
         # =====================================================================
         # Unified Metric Assembly
@@ -858,28 +1234,47 @@ class FeatureFilter(DatasetProcessor):
         The quality stage is intentionally runnable without a preceding
         missing-value stage.  When both ``idx_mar`` and ``idx_mnar`` (or a
         ``imputation_route`` or legacy ``missingness_type`` column) are
-        available, R-route features are subject to QC-RSD and S-route
-        features are exempt from that check. When the
+        available, the legacy policy exempts S-route features from QC-RSD.
+        The explicit evaluate policy screens every evaluable feature and
+        records rescued features with undefined precision. Without an explicit
+        policy the historical joint-test preset enables this check. When the
         missingness labels are unavailable, this method enters explicit
         ``quality_only`` mode and applies Blank/QC and QC-RSD to every input
         feature.  It never re-runs ``classify_missing_types`` and therefore
         cannot manufacture route labels at an independent action boundary.
         """
         feature_metadata = self.dataset.feature_metadata
-        normalized_missingness = routes_from_metadata(
-            feature_metadata, default=None, strict=False
+        self._invalidate_cached_properties()
+        joint = self.config.get("joint_test_routing", False)
+        for metadata in (feature_metadata, missingness_tracking):
+            if metadata is not None and "joint_test_routing" in metadata:
+                modes = metadata["joint_test_routing"].dropna().unique()
+                if len(modes) > 1:
+                    raise ValueError(
+                        "Inconsistent joint_test_routing markers across "
+                        "features."
+                    )
+                if len(modes):
+                    joint = bool(modes[0])
+                    break
+        self.stats["quality_joint_test_routing"] = joint
+        policy = self.config.get("rescued_qc_rsd_policy") or (
+            "evaluate" if joint else "exempt"
         )
-        metadata_has_missingness = normalized_missingness.isin(
-            {R_ROUTE, S_ROUTE}
-        ).any()
-        if idx_mar is None and metadata_has_missingness:
-            idx_mar = feature_metadata.index[
-                normalized_missingness == R_ROUTE
-            ]
-        if idx_mnar is None and metadata_has_missingness:
-            idx_mnar = feature_metadata.index[
-                normalized_missingness == S_ROUTE
-            ]
+        self.stats["rescued_qc_rsd_policy"] = policy
+        if "quality_route" in feature_metadata:
+            quality_labels = normalize_route_labels(
+                feature_metadata["quality_route"]
+            )
+        else:
+            quality_labels = routes_from_metadata(
+                feature_metadata, default=None, strict=False
+            )
+        has_quality_routes = quality_labels.isin({R_ROUTE, S_ROUTE}).any()
+        if idx_mar is None and has_quality_routes:
+            idx_mar = feature_metadata.index[quality_labels == R_ROUTE]
+        if idx_mnar is None and has_quality_routes:
+            idx_mnar = feature_metadata.index[quality_labels == S_ROUTE]
 
         # A quality action must not infer upstream missingness state.  Both
         # sets are required for the missingness-aware policy; otherwise the
@@ -961,6 +1356,8 @@ class FeatureFilter(DatasetProcessor):
         blank_mask = (
             self.frame.columns.get_level_values(sample_type) == blank_label
         )
+        self.stats["quality_has_blanks"] = bool(blank_mask.any())
+        self.stats["quality_has_qcs"] = bool(qc_mask.any())
         current_idx = self.frame.index
         logger.info(f"Features before filtering: {len(current_idx)}")
 
@@ -987,13 +1384,22 @@ class FeatureFilter(DatasetProcessor):
         feature_counts["post_stage2_blank"] = len(current_idx)
 
         # QC RSD Quality Check
+        unverified = current_idx[:0]
         if qc_mask.any():
             df_qc = self.frame.loc[current_idx, qc_mask]
             std_qc = df_qc.std(axis=1, ddof=1)
             mean_qc = df_qc.mean(axis=1)
 
             self.stats["qc_rsd_all"] = std_qc / mean_qc
-            if quality_only:
+            if policy == "evaluate":
+                rsd = self.stats["qc_rsd_all"]
+                rsd = rsd.where(mean_qc.gt(0) & np.isfinite(rsd))
+                self.stats["qc_rsd_all"] = rsd
+                unverified = rsd.index[rsd.isna() & rsd.index.isin(idx_mnar)]
+                final_idx = rsd.index[
+                    rsd.le(qc_rsd_tol) | rsd.index.isin(unverified)
+                ]
+            elif quality_only:
                 # No upstream labels: QC-RSD applies to every feature that
                 # passed Blank/QC. Do not invent an R-route assignment.
                 pass_quality = self.stats["qc_rsd_all"].loc[current_idx]
@@ -1011,7 +1417,10 @@ class FeatureFilter(DatasetProcessor):
         else:
             final_idx = current_idx
             self.stats["idx_dropped_rsd"] = pd.Index([])
+            if policy == "evaluate":
+                unverified = current_idx.intersection(idx_mnar)
 
+        self.stats["idx_precision_unverified"] = unverified
         self.stats["idx_retained_stage2"] = final_idx
         feature_counts["post_stage2_rsd"] = len(final_idx)
         df_final = self.frame.loc[final_idx].copy()
@@ -1019,7 +1428,7 @@ class FeatureFilter(DatasetProcessor):
         # Generate detailed tracking table via private helper
         start_idx = (
             self.frame.index
-            if quality_only
+            if quality_only or policy == "evaluate"
             else idx_mar.union(idx_mnar).intersection(self.frame.index)
         )
         self.stats["quality_pre_stage2_count"] = len(start_idx)
@@ -1030,12 +1439,36 @@ class FeatureFilter(DatasetProcessor):
             quality_only=quality_only,
         )
         self.stats["stage2_tracking"] = df_tracking
+        routes = ["UNCLASSIFIED"] if quality_only else [R_ROUTE, S_ROUTE]
+        summary = pd.crosstab(
+            df_tracking["Quality-filtering status"], df_tracking["Base_Type"]
+        ).reindex(
+            index=[
+                "Retained",
+                "Excluded by Blank/QC gate",
+                "Excluded by QC-RSD gate",
+            ],
+            columns=routes,
+            fill_value=0,
+        )
+        summary.columns = [
+            route if route != "UNCLASSIFIED" else "Unclassified"
+            for route in routes
+        ]
+        summary["All features"] = summary.sum(axis=1)
+        summary.loc["Entered quality filtering"] = summary.sum(axis=0)
+        self.stats["quality_filtering_summary"] = summary
 
         audit_tables = self._audit_snapshot()
+        retained_metadata = feature_metadata.loc[list(final_idx)].copy()
+        if policy == "evaluate" or "precision_unverified" in retained_metadata:
+            retained_metadata["precision_unverified"] = (
+                retained_metadata.index.isin(unverified)
+            )
         result_dataset = self._to_dataset(
             df_final,
             context_updates={"pipeline_stage": "Low-quality filtering"},
-            feature_metadata=feature_metadata.loc[list(final_idx)],
+            feature_metadata=retained_metadata,
         )
         return StageResult(
             data=result_dataset,
@@ -1072,7 +1505,12 @@ class FeatureFilter(DatasetProcessor):
             idx_mnar=idx_mnar,
             runtime_overrides=runtime_overrides,
             allowed_override_keys=frozenset(
-                {"qc_rsd_tol", "blank_qc_ratio_tol"}
+                {
+                    "qc_rsd_tol",
+                    "blank_qc_ratio_tol",
+                    "joint_test_routing",
+                    "rescued_qc_rsd_policy",
+                }
             ),
         )
         return runner.run()
@@ -1108,12 +1546,8 @@ class FeatureFilter(DatasetProcessor):
             val_qc = qc_mean.get(feat, np.nan)
             ratio_val = np.nan
 
-            if pd.notna(val_qc):
-                if val_qc > 1e-9:
-                    safe_val_blank = 0.0 if pd.isna(val_blank) else val_blank
-                    ratio_val = round(safe_val_blank / val_qc, 4)
-                else:
-                    ratio_val = "QC Mean <= 0"
+            if pd.notna(val_qc) and val_qc > 0 and pd.notna(val_blank):
+                ratio_val = round(val_blank / val_qc, 4)
 
             val_rsd = qc_rsd.get(feat, np.nan)
             rsd_val = round(val_rsd, 4) if pd.notna(val_rsd) else np.nan
@@ -1155,8 +1589,30 @@ class FeatureFilter(DatasetProcessor):
                     2,
                 )
 
-            if base_type == S_ROUTE and feat not in idx_dropped_blank:
+            if not self.stats["quality_has_blanks"]:
+                blank_check_status = "Skipped (no Blank samples)"
+            elif not self.stats["quality_has_qcs"]:
+                blank_check_status = "Skipped (no QC samples)"
+            elif pd.isna(val_qc) or val_qc <= 0:
+                blank_check_status = (
+                    "Unevaluable (QC mean missing or nonpositive)"
+                )
+            elif pd.isna(val_blank):
+                blank_check_status = "Blank undetected (treated as zero)"
+
+            if feat in idx_dropped_blank:
+                rsd_check_status = "Skipped"
+            elif feat in self.stats["idx_precision_unverified"]:
+                rsd_check_status = "precision_unverified"
+            elif not self.stats["quality_has_qcs"]:
+                rsd_check_status = "Skipped (no QC samples)"
+            elif (
+                base_type == S_ROUTE
+                and self.stats["rescued_qc_rsd_policy"] == "exempt"
+            ):
                 rsd_check_status = "Exempted (S-route)"
+            elif not np.isfinite(val_rsd):
+                rsd_check_status = "Unevaluable (QC RSD undefined)"
 
             track_data.append(
                 {
@@ -1167,6 +1623,13 @@ class FeatureFilter(DatasetProcessor):
                     "RSD_Value": rsd_val,
                     "RSD_Check": rsd_check_status,
                     "Stage2_Status": stage2_status,
+                    "Quality-filtering status": (
+                        "Retained"
+                        if stage2_status == "Keep"
+                        else "Excluded by Blank/QC gate"
+                        if feat in idx_dropped_blank
+                        else "Excluded by QC-RSD gate"
+                    ),
                     "_sort": sort_order,
                 }
             )
@@ -1180,6 +1643,7 @@ class FeatureFilter(DatasetProcessor):
                     "RSD_Value",
                     "RSD_Check",
                     "Stage2_Status",
+                    "Quality-filtering status",
                 ],
                 index=pd.Index([], name="Feature_ID"),
             )
@@ -1233,6 +1697,8 @@ class FeatureFilter(DatasetProcessor):
             "filtering_mode": (
                 "quality_only" if quality_only else "missingness_aware"
             ),
+            "blank_samples_present": self.stats.get("quality_has_blanks"),
+            "qc_samples_present": self.stats.get("quality_has_qcs"),
             "missingness_classified": not quality_only,
             "thresholds": {
                 "blank_qc_ratio_tol": self.config.get(
@@ -1284,4 +1750,19 @@ class FeatureFilter(DatasetProcessor):
                 },
             },
         }
+        tracking = self.stats.get("stage2_tracking")
+        if isinstance(tracking, pd.DataFrame):
+            metrics["quality_check_counts"] = {
+                column: tracking[column].value_counts().to_dict()
+                for column in ("Ratio_Check", "RSD_Check")
+            }
+        metrics["joint_test_routing"] = self.stats.get(
+            "quality_joint_test_routing", False
+        )
+        metrics["rescued_qc_rsd_policy"] = self.stats.get(
+            "rescued_qc_rsd_policy"
+        )
+        metrics["precision_unverified_count"] = len(
+            self.stats.get("idx_precision_unverified", [])
+        )
         return metrics

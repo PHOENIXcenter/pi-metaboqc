@@ -9,14 +9,33 @@ from __future__ import annotations
 import matplotlib.pyplot as plt
 import numpy as np
 
-from ...constants import DEFAULT_RANDOM_SEED
 from ...statistics import metrics as su
 from .. import annotation_layout as al
 from .. import plot_utils as pu
 
 
+_LOG_INTENSITY = r"$\log_{2}(1 + \mathrm{intensity})$"
+
+
 class ImputationDiagnosticsMixin:
     """Provide masked-value density and reconstruction scatter diagnostics."""
+
+    def _plot_holdout_sample_structure(
+        self, metrics: dict[str, float], ax: plt.Axes
+    ) -> None:
+        """Explain the selected candidate's saved structure score on the
+        holdout.
+        """
+        from ..sample_structure import plot_sample_structure_change_map
+
+        plot_sample_structure_change_map(
+            ax,
+            metrics.get("holdout_sample_structure") or {},
+            title="Sample structure preservation\n(masked evaluation)",
+            compact_style=True,
+            stage="imputation",
+            view="pairs",
+        )
 
     def _plot_masked_distribution_fidelity(
         self,
@@ -31,8 +50,6 @@ class ImputationDiagnosticsMixin:
         """
         Plot score-aligned density fidelity for pooled masked nonblank values.
         """
-        from scipy.stats import gaussian_kde
-
         return_fig = ax is None
         if ax is None:
             fig, ax = plt.subplots(
@@ -59,40 +76,15 @@ class ImputationDiagnosticsMixin:
             )
             self._apply_standard_format(
                 ax=ax,
-                title="Masked-Value Distribution Fidelity"
-                if compact_title
-                else "Masked-Value Distribution Fidelity",
-                xlabel="log2 Intensity",
-                ylabel="Relative Density",
+                title="Distribution fidelity\n(masked values)",
+                xlabel=_LOG_INTENSITY,
+                ylabel="Relative density",
                 append_stage=False,
             )
             return fig if return_fig else ax
 
-        x_min = min(float(np.min(truth)), float(np.min(reconstruction)))
-        x_max = max(float(np.max(truth)), float(np.max(reconstruction)))
-        margin = (x_max - x_min) * 0.10 if x_max > x_min else 1.0
-        x_grid = np.linspace(x_min - margin, x_max + margin, 500)
-
-        def _evaluate_kde(
-            values: np.ndarray,
-            seed_sequence: np.random.SeedSequence,
-        ) -> np.ndarray:
-            kde_values = values.copy()
-            if np.nanstd(kde_values) < 1e-6:
-                rng = np.random.default_rng(seed_sequence)
-                kde_values += rng.normal(0.0, 1e-4, size=kde_values.size)
-            return gaussian_kde(kde_values)(x_grid)
-
-        base_seed = int(
-            self.imp_obj.attrs.get("global_seed", DEFAULT_RANDOM_SEED)
-        )
-        truth_seed, reconstruction_seed = np.random.SeedSequence(
-            base_seed
-        ).spawn(2)
-        truth_density = _evaluate_kde(truth, truth_seed)
-        reconstruction_density = _evaluate_kde(
-            reconstruction,
-            reconstruction_seed,
+        x_grid, truth_density, reconstruction_density = su._jsd_density_grid(
+            truth, reconstruction
         )
         y_max = max(
             float(np.nanmax(truth_density)),
@@ -114,6 +106,7 @@ class ImputationDiagnosticsMixin:
             color="black",
             linestyle="--",
             linewidth=0.75 if article_compact else 1.5,
+            marker="o" if x_grid.size == 1 else None,
             zorder=2,
         )
         ax.plot(
@@ -121,6 +114,8 @@ class ImputationDiagnosticsMixin:
             reconstruction_density,
             color=pu.PRIMARY_ACCENT_COLOR,
             linewidth=pu.DEFAULT_GUIDE_LINEWIDTH,
+            marker="o" if x_grid.size == 1 else None,
+            markerfacecolor="none",
             zorder=3,
         )
         ax.set_ylim(0.0, y_max * 1.35)
@@ -131,18 +126,19 @@ class ImputationDiagnosticsMixin:
             wasserstein = su.finite_or_nan(
                 metrics.get("Wasserstein_Normalized")
             )
+            score = su.finite_or_nan(
+                metrics.get("Distribution_Preservation_Score")
+            )
             annotation_lines = []
             if np.isfinite(jsd):
-                annotation_lines.append(
-                    f"JSD: {jsd:.3f}"
-                    if article_compact
-                    else f"Jensen-Shannon distance: {jsd:.3f}"
-                )
+                annotation_lines.append(f"Jensen–Shannon distance: {jsd:.3f}")
             if np.isfinite(wasserstein):
                 annotation_lines.append(
-                    f"W: {wasserstein:.3f}"
-                    if article_compact
-                    else f"Normalized Wasserstein distance: {wasserstein:.3f}"
+                    f"Normalized Wasserstein distance: {wasserstein:.3f}"
+                )
+            if np.isfinite(score):
+                annotation_lines.append(
+                    f"Distribution fidelity score: {score:.3f}"
                 )
             if annotation_lines:
                 metric_annotation = ax.text(
@@ -170,14 +166,14 @@ class ImputationDiagnosticsMixin:
                         color="black",
                         linestyle="--",
                         linewidth=0.75 if article_compact else 1.5,
-                        label="Known masked values",
+                        label="Observed values before masking",
                     ),
                     mlines.Line2D(
                         [],
                         [],
                         color=pu.PRIMARY_ACCENT_COLOR,
                         linewidth=pu.DEFAULT_GUIDE_LINEWIDTH,
-                        label="Reconstructed values",
+                        label="Predicted values",
                     ),
                 ]
             )
@@ -201,11 +197,9 @@ class ImputationDiagnosticsMixin:
 
         self._apply_standard_format(
             ax=ax,
-            title="Masked-Value Distribution Fidelity"
-            if compact_title
-            else "Masked-Value Distribution Fidelity",
-            xlabel="log2 Intensity",
-            ylabel="Relative Density",
+            title="Distribution fidelity\n(masked values)",
+            xlabel=_LOG_INTENSITY,
+            ylabel="Relative density" if x_grid.size > 1 else "Relative mass",
             append_stage=False,
         )
         return fig if return_fig else ax
@@ -228,7 +222,7 @@ class ImputationDiagnosticsMixin:
                 color="black",
                 linestyle="--",
                 linewidth=1.5,
-                label="Known masked values",
+                label="Observed values before masking",
             ),
             mlines.Line2D(
                 [],
@@ -236,7 +230,7 @@ class ImputationDiagnosticsMixin:
                 color=pu.PRIMARY_ACCENT_COLOR,
                 linestyle="-",
                 linewidth=pu.DEFAULT_GUIDE_LINEWIDTH,
-                label="Reconstructed values",
+                label="Predicted values",
             ),
         ]
         ax.legend(
@@ -271,6 +265,7 @@ class ImputationDiagnosticsMixin:
         show_colorbar: bool = True,
         article_compact: bool = False,
         ax: plt.Axes | None = None,
+        show_mask_support: bool = False,
     ) -> plt.Figure | plt.Axes:
         """Plot hexbin scatter of true vs imputed values from mask test."""
         if ax is None:
@@ -320,14 +315,57 @@ class ImputationDiagnosticsMixin:
             zorder=3,
         )
 
-        nrmse_total = float(metrics.get("NRMSE_Total", np.nan))
-        nrmse_low = float(metrics.get("NRMSE_Low", np.nan))
-        annot_lines = [f"NRMSE (total): {nrmse_total:.4f}"]
-        if np.isfinite(nrmse_low):
-            annot_lines.append(f"NRMSE (low): {nrmse_low:.4f}")
+        nrmse_total = su.finite_or_nan(metrics.get("NRMSE_Total"))
+        total_label = (
+            f"{nrmse_total:.3f}" if np.isfinite(nrmse_total) else "unranked"
+        )
+        annot_lines = [f"NRMSE (total): {total_label}"]
+        score = su.finite_or_nan(metrics.get("Reconstruction_Score"))
+        if np.isfinite(score) and np.isfinite(nrmse_total):
+            annot_lines.append(f"Reconstruction score: {score:.3f}")
+        domain = metrics.get("numerical_domain") or {}
+        if (
+            domain.get("unresolved_count")
+            and domain.get("predicted_count") is not None
+        ):
+            annot_lines = [
+                "NRMSE (total): incomplete holdout",
+                f"Delivered: {domain['predicted_count']:,}/"
+                f"{domain['target_count']:,}",
+            ]
+        if domain.get("fallback_count"):
+            annot_lines.append(f"Fallback: {domain['fallback_count']:,}")
+        if domain.get("unresolved_count"):
+            annot_lines.append(f"Unresolved: {domain['unresolved_count']:,}")
+        elif (
+            domain.get("predicted_count") is not None
+            and domain.get("target_count") is not None
+            and domain["predicted_count"] < domain["target_count"]
+        ):
+            annot_lines.append(
+                f"Coverage: {domain['predicted_count']}/"
+                f"{domain['target_count']}"
+            )
+        if (
+            total_label == "unranked"
+            and metrics.get("reason")
+            and not domain.get("unresolved_count")
+        ):
+            from textwrap import fill
+
+            annot_lines.append(fill(str(metrics["reason"]), width=46))
+        if show_mask_support and self.payload.evaluation_mask:
+            plan = self.payload.evaluation_mask
+            if (
+                plan.get("masked") is not None
+                and plan.get("observed") is not None
+            ):
+                annot_lines.append(
+                    f"Masked cells: {plan['masked']:,}/{plan['observed']:,}"
+                )
         annot_text = "\n".join(annot_lines)
 
-        title_str = "R-route Masked Simulation"
+        title_str = "Masked reconstruction"
         if method_name:
             is_selected = method_name.strip().startswith("*")
             clean_name = method_name.replace("*", "").strip()
@@ -343,6 +381,8 @@ class ImputationDiagnosticsMixin:
             else:
                 display = clean_name.title()
 
+            if metrics.get("benchmark_role") == "control":
+                display += " · control"
             if is_selected:
                 display = f"* {display}"
 
@@ -354,8 +394,8 @@ class ImputationDiagnosticsMixin:
         self._apply_standard_format(
             ax=current_ax,
             title=title_str,
-            xlabel="Known Masked Intensity (log2)",
-            ylabel="Reconstructed Intensity (log2)",
+            xlabel=f"Observed {_LOG_INTENSITY}",
+            ylabel=f"Predicted {_LOG_INTENSITY}",
             append_stage=False,
         )
 
@@ -365,11 +405,12 @@ class ImputationDiagnosticsMixin:
 
         if show_colorbar:
             cb = fig.colorbar(hb, ax=current_ax)
-            cb.set_label("Log10(Count)")
+            cb.set_label("Cells per bin")
             pu.format_colorbar_axes(cb.ax)
         al.add_auto_annotation(
             ax=current_ax,
             text=annot_text,
+            expand_axes=axis_lims is None,
             occupancy_arrays=[np.column_stack((true_vals, pred_vals))],
             fontsize=pu.DEFAULT_ANNOTATION_FONTSIZE,
             bbox=pu.ai_ready_text_bbox(pad=0.25 if article_compact else 0.4),

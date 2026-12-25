@@ -9,6 +9,7 @@ artifact dispatch rather than individual numerical kernels.
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -34,25 +35,108 @@ from pimqc.processing.audit import (
 from pimqc.serialization import read_audit_payload, write_audit_payload
 
 PipelineData = tuple[pd.DataFrame, pd.DataFrame, dict[str, object]]
-pytestmark = pytest.mark.slow
 
 
+@pytest.mark.slow
 def test_complete_pipeline_without_missing_values(synthetic_pipeline_data):
     """Preserve the no-MV route through correction, imputation, and reports."""
     metadata, intensity, parameters = synthetic_pipeline_data
     filled = intensity.T.fillna(intensity.median(axis=1)).T.astype(float)
-    parameters["SignalCorrector"]["n_jobs"] = 1
-    parameters["DataNormalizer"]["n_jobs"] = 1
     result = run_pipeline(metadata, filled, parameters)
     assert (
         result.stage_results["high_mv_feature_filtering"].audit.execution_status
         == "skipped"
     )
     assert result.stage_results["missing_value_imputation"].audit.skipped
-    assert not result.data.intensity.isna().any().any()
+    assert (
+        result.stage_tables["high_mv_filtered"]
+        .feature_metadata["quality_route"]
+        .eq("R-route")
+        .all()
+    )
+    assert result.data is result.stage_tables["normalized"]
+    assert np.isfinite(result.data.intensity.to_numpy()).all()
     assert all(
         pd.api.types.is_numeric_dtype(dtype)
         for dtype in result.data.intensity.dtypes
+    )
+
+
+@pytest.mark.slow
+def test_unsupported_subject_group_reaches_report_with_na(
+    synthetic_pipeline_data, tmp_path
+):
+    """Keep an undetected group visible in the actual final matrix and
+    reports.
+    """
+    from pimqc.reporting import NarrativeStatsReporter
+
+    metadata, intensity, parameters = synthetic_pipeline_data
+    target = metadata.loc[metadata["Bio Group"].eq("GroupA"), "Sample Name"]
+    intensity.loc["Feature_001", target] = float("nan")
+    parameters["MissingValueImputer"]["completion_policy"] = "retain"
+    with patch("pimqc.pipeline.DataNormalizer") as normalizer:
+        result = run_pipeline(metadata, intensity, parameters)
+        normalizer.assert_not_called()
+    assert result.data is result.stage_tables["imputed"]
+    assert result.data.intensity.loc["Feature_001", target].isna().all()
+    assert "normalization" not in result.stage_results
+    assert "normalization" not in result.assessments
+    assert "normalized" not in result.stage_tables
+    metrics = result.pipeline_metrics
+    assert metrics["missing_value_imputation"]["imputation_status"] == "Partial"
+    assert metrics["normalization"]["execution_status"] == "not_run"
+    assert "missing_value_imputation" in result.assessments
+    NarrativeStatsReporter(base_dir=str(tmp_path)).generate_markdown(
+        result.report_input
+    )
+    for name in ("Report_Comprehensive.md", "Report_Brief.md"):
+        report = next(tmp_path.rglob(name)).read_text(encoding="utf-8")
+        assert metrics["normalization"]["reason"] in report
+        assert "06_Normalized_Data/" not in report
+        remaining = int(
+            result.data.intensity.loc["Feature_001", target].isna().sum()
+        )
+        if name == "Report_Comprehensive.md":
+            assert "Retained NA" in report
+            actual = next(
+                line
+                for line in report.splitlines()
+                if line.startswith("| Actual sample |")
+            )
+            assert int(actual.strip("|").split("|")[-1]) == remaining
+        else:
+            assert f"{remaining} gaps remain in the final matrix." in report
+        assert "Original missing cells on S-route features" not in report
+
+
+@pytest.mark.slow
+def test_complete_delivery_excludes_unsupported_feature_and_normalizes(
+    synthetic_pipeline_data,
+):
+    """Exclude the unsupported feature before normalizing a complete matrix."""
+    metadata, intensity, parameters = synthetic_pipeline_data
+    target = metadata.loc[metadata["Bio Group"].eq("GroupA"), "Sample Name"]
+    intensity.loc["Feature_001", target] = float("nan")
+    parameters["MissingValueImputer"]["completion_policy"] = "complete"
+    result = run_pipeline(metadata, intensity, parameters)
+    imputed = result.stage_tables["imputed"]
+    targets = imputed.role_sample_ids("actual").union(
+        imputed.role_sample_ids("qc")
+    )
+    assert not imputed.intensity.loc[:, targets].isna().any().any()
+    assert "Feature_001" not in imputed.feature_ids
+    assert "normalized" in result.stage_tables
+    audit = result.stage_results["missing_value_imputation"].audit
+    entries = audit.route_entries
+    excluded = entries.loc[entries["feature"].eq("Feature_001")]
+    assert (
+        not excluded.empty
+        and excluded["delivery_action"].eq("excluded_feature").all()
+    )
+    assert excluded["reason"].eq("no_subject_group_observations").all()
+    assert (
+        excluded["delivery_reason"].eq("feature_has_unsupported_target").all()
     )
 
 
@@ -62,6 +146,7 @@ def test_complete_pipeline_without_missing_values(synthetic_pipeline_data):
 @patch("pimqc.plotting.base.BasePlotter.save_and_show_pw")
 @patch("pimqc.pipeline.ru.NarrativeStatsReporter")
 @patch("pimqc.pipeline.ru.VisualAssetReporter")
+@pytest.mark.slow
 def test_run_pipeline_with_artifact_dispatch(
     mock_visual_reporter: Mock,
     mock_narrative_reporter: Mock,
@@ -76,13 +161,27 @@ def test_run_pipeline_with_artifact_dispatch(
     metadata, intensity, parameters = synthetic_pipeline_data
     mock_ensure_directory.side_effect = lambda path: Path(path)
 
-    result = run_pipeline(
-        meta_df=metadata,
-        int_df=intensity,
-        params=parameters,
-        output_dir=str(tmp_path / "synthetic_pipeline"),
-    )
+    # The layout suite covers the QA panels. Here each stage must still
+    # supply real diagnostic inputs and send its dashboard to the writer.
+    with patch(
+        "pimqc.plotting.assessment.AssessmentPlotter.plot_assessment_dashboard",
+        autospec=True,
+    ) as build_dashboard:
+        result = run_pipeline(
+            meta_df=metadata,
+            int_df=intensity,
+            params=parameters,
+            output_dir=str(tmp_path / "synthetic_pipeline"),
+        )
 
+    active = [
+        v.audit for v in result.assessments.values() if not v.audit.skipped
+    ]
+    assert build_dashboard.call_count == len(active) > 0
+    assert all(
+        call.kwargs["corr_mat"] is audit.qc_correlation
+        for call, audit in zip(build_dashboard.call_args_list, active)
+    )
     assert isinstance(result, PipelineResult)
     assert result.data is result.stage_tables["normalized"]
     assert result.stage_results["normalization"].data is result.data
@@ -93,7 +192,10 @@ def test_run_pipeline_with_artifact_dispatch(
     )
     assert result.report_input.pipeline_metrics is result.pipeline_metrics
     assert mock_to_csv.call_count > 0
-    assert mock_save_figure.call_count > 0
+    assert not any(
+        Path(call.kwargs["file_path"]).name.endswith("_Legend")
+        for call in mock_save_figure.call_args_list
+    )
     assert mock_narrative_reporter.called
     assert mock_visual_reporter.called
     compile_report = mock_visual_reporter.return_value.compile_assessor_report
@@ -106,7 +208,10 @@ def test_run_pipeline_with_artifact_dispatch(
         for item in result.assessments.values()
         if not item.audit.skipped
     ]
-    assert mock_save_dashboard.call_count > 0
+    assert any(
+        Path(call.kwargs["file_path"]).name == "QA_Summary_Dashboard.svg"
+        for call in mock_save_dashboard.call_args_list
+    )
 
 
 @patch("pimqc.pipeline.ensure_directory")
@@ -115,6 +220,7 @@ def test_run_pipeline_with_artifact_dispatch(
 @patch("pimqc.plotting.base.BasePlotter.save_and_show_pw")
 @patch("pimqc.pipeline.ru.NarrativeStatsReporter")
 @patch("pimqc.pipeline.ru.VisualAssetReporter")
+@pytest.mark.slow
 def test_run_pipeline_in_memory_has_no_artifact_side_effects(
     mock_visual_reporter: Mock,
     mock_narrative_reporter: Mock,
@@ -134,6 +240,20 @@ def test_run_pipeline_in_memory_has_no_artifact_side_effects(
         params=parameters,
         output_dir=None,
     )
+
+    screened = result.stage_tables["high_mv_filtered"]
+    assert "Feature_024" not in screened.feature_ids
+    routes = screened.feature_metadata["quality_route"]
+    assert routes.at["Feature_022"] == "R-route"
+    assert routes.at["Feature_023"] == "S-route"
+    quality = result.stage_results["low_quality_feature_filtering"].audit
+    tracking = quality.feature_tracking
+    assert tracking.at["Feature_020", "Ratio_Check"] == "Failed"
+    assert tracking.at["Feature_021", "RSD_Check"] == "Failed"
+    assert {"Feature_020", "Feature_021"}.isdisjoint(result.data.feature_ids)
+    for feature in ("Feature_022", "Feature_023"):
+        assert screened.intensity.loc[feature].isna().any()
+        assert np.isfinite(result.data.intensity.loc[feature]).all()
 
     assert isinstance(result, PipelineResult)
     assert set(result.stage_results) == {
@@ -238,6 +358,8 @@ def test_run_pipeline_in_memory_has_no_artifact_side_effects(
 @patch("pimqc.plotting.base.BasePlotter.save_and_show_pw")
 @patch("pimqc.pipeline.ru.NarrativeStatsReporter")
 @patch("pimqc.pipeline.ru.VisualAssetReporter")
+@pytest.mark.slow
+@pytest.mark.packaged_data
 def test_run_pipeline_with_bundled_project_data(
     mock_visual_reporter: Mock,
     mock_narrative_reporter: Mock,
@@ -260,11 +382,40 @@ def test_run_pipeline_with_bundled_project_data(
     )
 
     assert isinstance(result, PipelineResult)
+    routing = result.pipeline_metrics["missing_value_imputation"][
+        "missingness_routing"
+    ]
+    assert routing["policy"] == "role_aware"
+    assert routing["retained_target_na_count"] == 0
+    assert routing["completion"]["policy"] == "complete"
+    # AUTO candidates and their fit settings determine quality-stage attrition.
+    quality_data = result.stage_tables["quality_filtered"]
+    quality_tracking = result.stage_results[
+        "low_quality_feature_filtering"
+    ].audit.feature_tracking
+    retained_ids = quality_tracking.index[
+        quality_tracking["Stage2_Status"].eq("Keep")
+    ]
+    assert len(retained_ids) > 0
+    pd.testing.assert_index_equal(
+        quality_data.feature_ids.sort_values(),
+        retained_ids.sort_values(),
+        check_names=False,
+    )
+    assert (
+        result.pipeline_metrics["low_quality_feature_filtering"][
+            "rescued_qc_rsd_policy"
+        ]
+        == "evaluate"
+    )
     assert result.data is result.stage_tables["normalized"]
     assert mock_to_csv.call_count > 0
     assert mock_narrative_reporter.called
     assert mock_visual_reporter.called
-    assert mock_save_figure.call_count > 0
+    assert not any(
+        Path(call.kwargs["file_path"]).name.endswith("_Legend")
+        for call in mock_save_figure.call_args_list
+    )
     assert mock_save_dashboard.call_count > 0
     assert (
         result.pipeline_metrics["missing_value_imputation"]["selection"][

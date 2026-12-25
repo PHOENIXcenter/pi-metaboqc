@@ -22,6 +22,9 @@ from .metrics import (
     robust_feature_zscore,
 )
 
+SCALE_LOG_RATIO_TOLERANCE = 0.25
+SCALE_RELATIVE_DELTA_TOLERANCE = 0.35
+
 
 def calc_sample_structure_arrays(
     raw_obj: pd.DataFrame,
@@ -59,7 +62,11 @@ def calc_sample_structure_arrays(
             "Actual sample",
             "Sample",
         )
-        if actual_columns.empty:
+        sample_type = raw_obj.attrs.get("sample_type", "Sample Type")
+        if (
+            not isinstance(raw_obj.columns, pd.MultiIndex)
+            or sample_type not in raw_obj.columns.names
+        ):
             actual_columns = log_raw.columns
         sample_cols = (
             actual_columns.intersection(log_raw.columns)
@@ -174,6 +181,8 @@ def calc_sample_structure_arrays(
                 "n_neighbors": float("nan"),
             }
 
+        if not raw_geom_dist.size:
+            return empty
         n_samples = raw_z.shape[1]
         if n_samples >= 3:
             n_neighbors = max(1, min(5, (n_samples - 1) // 2))
@@ -184,6 +193,7 @@ def calc_sample_structure_arrays(
                 kind="stable",
             )
             local_trustworthiness = []
+            retained_neighbors = []
             denominator = n_neighbors * (2 * n_samples - 3 * n_neighbors - 1)
             for sample_idx in range(n_samples):
                 raw_neighbors = raw_order[sample_idx]
@@ -201,6 +211,9 @@ def calc_sample_structure_arrays(
                     raw_neighbors,
                     assume_unique=False,
                 )
+                # Overlap is descriptive. The score still weights each new
+                # neighbor by its original rank beyond the k-neighbor set.
+                retained_neighbors.append(n_neighbors - len(intruders))
                 penalty = np.maximum(ranks[intruders] - n_neighbors, 0).sum()
                 local_score = 1.0 - (2.0 * penalty / denominator)
                 local_trustworthiness.append(
@@ -213,6 +226,9 @@ def calc_sample_structure_arrays(
             trust_value = finite_or_nan(np.mean(local_trustworthiness))
             empty["geometry"]["neighborhood_trustworthiness"] = trust_value
             empty["geometry"]["n_neighbors"] = float(n_neighbors)
+            empty["geometry"]["retained_neighbors"] = pd.Series(
+                retained_neighbors, index=raw_z.columns, dtype=int
+            )
             empty["geometry"]["sample_neighborhood_trustworthiness"] = (
                 pd.Series(
                     local_trustworthiness,
@@ -230,19 +246,38 @@ def calc_sample_structure_preservation(
     sample_cols: pd.Index | None = None,
     max_features: int | None = 5000,
     seed: int = DEFAULT_RANDOM_SEED,
-    scale_log_ratio_tol: float = 0.25,
-    scale_rel_delta_tol: float = 0.35,
+    scale_log_ratio_tol: float = SCALE_LOG_RATIO_TOLERANCE,
+    scale_rel_delta_tol: float = SCALE_RELATIVE_DELTA_TOLERANCE,
 ) -> dict[str, float]:
     """Calculate label-free actual-sample structure preservation metrics."""
-    return calc_sample_structure_diagnostics(
-        raw_obj,
-        transformed_obj,
-        sample_cols,
-        max_features,
-        seed,
-        scale_log_ratio_tol,
-        scale_rel_delta_tol,
-    )["metrics"]
+    geometry = calc_sample_structure_arrays(
+        raw_obj, transformed_obj, sample_cols, max_features, seed
+    )["geometry"]
+    return _summarize_sample_structure(
+        geometry, scale_log_ratio_tol, scale_rel_delta_tol
+    )
+
+
+def _pair_distance_density(geometry: dict[str, object]) -> dict[str, object]:
+    """Save every finite pair in one bounded, shared-axis histogram."""
+    before, after = geometry["raw_dist"], geometry["norm_dist"]
+    if not before.size:
+        return {}
+    lo = float(min(before.min(), after.min()))
+    hi = float(max(before.max(), after.max()))
+    padding = 0.03 * (hi - lo) if hi > lo else 0.05 * max(hi, 1.0)
+    # Keep a visible marker for each occupied bin in sparse data sets.
+    size = min(64, max(24, int(np.sqrt(before.size))))
+    edges = np.linspace(max(0.0, lo - padding), hi + padding, size + 1)
+    counts, _, _ = np.histogram2d(before, after, bins=(edges, edges))
+    return {
+        "edges": edges,
+        "counts": counts.astype(np.int64),
+        "n_neighbors": int(geometry["n_neighbors"]),
+        "neighbor_retention": float(
+            geometry["retained_neighbors"].mean() / geometry["n_neighbors"]
+        ),
+    }
 
 
 def calc_sample_structure_diagnostics(
@@ -251,13 +286,13 @@ def calc_sample_structure_diagnostics(
     sample_cols: pd.Index | None = None,
     max_features: int | None = 5000,
     seed: int = DEFAULT_RANDOM_SEED,
-    scale_log_ratio_tol: float = 0.25,
-    scale_rel_delta_tol: float = 0.35,
+    scale_log_ratio_tol: float = SCALE_LOG_RATIO_TOLERANCE,
+    scale_rel_delta_tol: float = SCALE_RELATIVE_DELTA_TOLERANCE,
 ) -> dict[str, object]:
     """Compute scores and plot-ready sample coordinates in one distance pass.
 
-    Pairwise arrays are execution-only intermediates. Only the O(n) sample
-    table and scalar scores are retained for audit and standalone rendering.
+    Pairwise arrays are execution-only intermediates. Retain a bounded
+    histogram and O(n) sample diagnostics for offline rendering.
     """
     geometry = calc_sample_structure_arrays(
         raw_obj=raw_obj,
@@ -282,6 +317,10 @@ def calc_sample_structure_diagnostics(
     ).dropna(subset=["scale_shift", "rank_rho"])
     return {
         "samples": samples,
+        "retained_neighbors": geometry.get(
+            "retained_neighbors", pd.Series(dtype=int)
+        ),
+        "pair_density": _pair_distance_density(geometry),
         "metrics": _summarize_sample_structure(
             geometry, scale_log_ratio_tol, scale_rel_delta_tol
         ),

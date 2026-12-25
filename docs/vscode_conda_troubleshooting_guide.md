@@ -1,13 +1,13 @@
-# VS Code and Conda troubleshooting — pi-metaboqc 1.5.0
+# VS Code and Conda troubleshooting — pi-metaboqc 1.6.0
 
-This guide covers the public [interactive tutorial](../examples/interactive_tutorial.ipynb) and [CLI example](../examples/run_pimqc.py). Follow the [installation instructions](../README.md#-installation) first. The optional R backend has its own [setup guide](r_backend.md).
+This guide covers the public [interactive tutorial](../examples/tutorial.ipynb) and [CLI example](../examples/run_pimqc.py). Follow the [installation instructions](installation.md) first. The optional R backend has its own [setup guide](r_backend.md).
 
 ## Select and verify the environment
 
-Select the `metaboqc` interpreter with **Python: Select Interpreter**. For notebooks, also select the matching kernel: a terminal's active environment does not determine the notebook kernel. Open a fresh terminal, activate the environment, and check the actual executable and installed package:
+Select the environment you created (named `pimqc` in the installation guide) with **Python: Select Interpreter**. For notebooks, also select the matching kernel: a terminal's active environment does not determine the notebook kernel. Open a fresh terminal, activate the environment, and check the actual executable and installed package:
 
 ```bash
-conda activate metaboqc
+conda activate pimqc
 python -c "import sys, pimqc; print(sys.executable); print(pimqc.__version__)"
 ```
 
@@ -27,11 +27,11 @@ weasyprint --version
 
 On Windows, `where.exe pandoc` and `where.exe weasyprint` help check which executables the terminal resolves. Shared-library errors such as a missing GObject or Pango library can indicate incomplete activation, a missing dependency, or incompatible library versions; they are not automatically a VS Code defect.
 
-Compare these checks in a newly activated Conda terminal and the VS Code terminal. Correct the selected environment or its dependencies before changing system paths. The report layer checks the active environment's `Library/bin` on Windows, but this cannot repair missing or incompatible libraries. Avoid committing machine-specific paths to the repository.
+Compare these checks in a newly activated Conda terminal and the notebook kernel. Since 1.6.0, report export adds the current Python environment's existing `Library/bin` directory to the process PATH on Windows before checking Pandoc, then uses the same setup for WeasyPrint. This handles kernels that inherit an incomplete Conda PATH without changing shell or system settings. An explicit `PYPANDOC_PANDOC` remains authoritative. Missing executables or incompatible libraries still require correction in the selected environment; avoid committing machine-specific paths to the repository.
 
-With `pdf_engine="weasyprint"`, export tries WeasyPrint, then XeLaTeX, then HTML. XeLaTeX is optional and needs `rsvg-convert` for SVG assets. Tools are not downloaded automatically. Successful HTML fallback returns `True`, so inspect the generated file and log to determine the actual format. CLI exit code `2` means scientific processing completed but report export failed; completed stage outputs remain available.
+With `pdf_engine="weasyprint"`, export tries WeasyPrint, then XeLaTeX, then HTML. XeLaTeX is optional and needs `rsvg-convert` for SVG assets. Tools are not downloaded automatically. Successful HTML fallback returns `True`, so inspect the generated file and log to determine the actual format. If the CLI finishes processing and then returns `2`, check the report converter. The stage outputs remain available. A command-line syntax error can return the same code before processing begins.
 
-The tutorial defaults to Markdown generation with `EXPORT_PDF = False`. Enable that switch only when you want final report conversion. It does not disable scientific computation or the notebook's diagnostic displays.
+The tutorial sets `EXPORT_PDF = True`. Set it to `False` to keep Markdown and JSON without requesting conversion. Processing and diagnostic plots still run.
 
 ## PowerShell activation policy
 

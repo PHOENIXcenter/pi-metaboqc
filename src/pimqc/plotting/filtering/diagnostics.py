@@ -626,8 +626,9 @@ class FilteringDiagnosticsMixin:
         plot_df = df[[x_col, hue_col]].copy()
         if hue_col == "Stage1_Status":
             plot_df = self._route_tracking(plot_df)
-            palette = {"R-route" if k == "MAR" else k: v
-                       for k, v in palette.items()}
+            palette = {
+                "R-route" if k == "MAR" else k: v for k, v in palette.items()
+            }
             hue_order = ["R-route" if k == "MAR" else k for k in hue_order]
         plot_df[x_col] = pd.to_numeric(plot_df[x_col], errors="coerce")
         plot_df = plot_df.dropna(subset=[x_col])
@@ -649,7 +650,7 @@ class FilteringDiagnosticsMixin:
                 color=palette[category],
                 edgecolor="k",
                 linewidth=pu.DEFAULT_AXIS_LINEWIDTH,
-                label=category,
+                label="Excluded" if category == "INVALID" else category,
                 zorder=z_idx,
             )
 
@@ -663,7 +664,11 @@ class FilteringDiagnosticsMixin:
         handles = [mlines.Line2D([], [], color="none", label="Status")]
         handles.extend(
             [
-                mpatches.Patch(facecolor=palette[cat], edgecolor="k", label=cat)
+                mpatches.Patch(
+                    facecolor=palette[cat],
+                    edgecolor="k",
+                    label="Excluded" if cat == "INVALID" else cat,
+                )
                 for cat in hue_order
                 if cat in palette
             ]
@@ -938,30 +943,49 @@ class FilteringDiagnosticsMixin:
         blank_safe = pd.to_numeric(blank_mean, errors="coerce")
         qc_values = pd.to_numeric(qc_mean, errors="coerce")
 
-        df_plot = pd.DataFrame(
-            {
-                "QC": np.log2(qc_values + 1),
-                "Blank": np.log2(blank_safe.fillna(0.0) + 1),
-            }
-        ).replace([np.inf, -np.inf], np.nan).dropna(subset=["QC", "Blank"])
+        df_plot = (
+            pd.DataFrame(
+                {
+                    "QC": np.log2(qc_values + 1),
+                    "Blank": np.log2(blank_safe.fillna(0.0) + 1),
+                }
+            )
+            .replace([np.inf, -np.inf], np.nan)
+            .dropna(subset=["QC", "Blank"])
+        )
         if df_plot.empty:
-            return None if ax is None else ax
+            fig, current_ax = plt.subplots() if ax is None else (ax.figure, ax)
+            current_ax.set_axis_off()
+            current_ax.set_title(
+                "Blank/QC Check", fontsize=pu.DEFAULT_TITLE_FONTSIZE
+            )
+            current_ax.text(
+                0.5,
+                0.5,
+                "No plottable Blank/QC pairs",
+                ha="center",
+                va="center",
+                transform=current_ax.transAxes,
+                fontsize=pu.DEFAULT_AXIS_LABEL_FONTSIZE,
+            )
+            return fig if ax is None else ax
 
         df_plot["Feature Type"] = "UNCLASSIFIED" if quality_only else "R-route"
         valid_mnar = idx_mnar.intersection(df_plot.index)
         if not valid_mnar.empty:
             df_plot.loc[valid_mnar, "Feature Type"] = "S-route"
 
-        # Use blank_safe for ratios to match the filtering engine.
-        # NaN <= 0.2 evaluates to False, falsely flagging them as Filtered.
         blank_qc_ratio_tol = self.payload.blank_qc_ratio_tolerance
-        qc_safe = qc_values.replace(0, np.finfo(float).eps)
-        ratio = blank_safe / qc_safe
-
+        dropped = self.audit_tables.get("idx_dropped_blank")
+        if dropped is None:
+            # Historical payloads may lack decisions. Apply the same
+            # undetected-Blank convention and zero-QC denominator as the engine.
+            ratio = blank_safe.fillna(0.0) / qc_values.replace(
+                0, np.finfo(float).eps
+            )
+            dropped = ratio.index[~ratio.le(blank_qc_ratio_tol)]
         df_plot["Status"] = np.where(
-            ratio.reindex(df_plot.index) <= blank_qc_ratio_tol,
-            "Retained",
-            "Filtered",
+            df_plot.index.isin(dropped), "Filtered", "Retained"
         )
 
         # Sort DataFrame so S-route points remain visible on top.
@@ -1028,9 +1052,7 @@ class FilteringDiagnosticsMixin:
         # The visual margin can be negative, but the cutoff relationship is
         # defined only for non-negative log2(mean + 1) intensities.
         x_line = np.linspace(max(0.0, x_limits[0]), x_limits[1], 200)
-        y_line = np.log2(
-            ((2**x_line - 1) * blank_qc_ratio_tol) + 1
-        )
+        y_line = np.log2(((2**x_line - 1) * blank_qc_ratio_tol) + 1)
         if np.isfinite(y_line).any() and np.nanmax(y_line) > y_limits[1]:
             current_ax.set_ylim(
                 y_limits[0], max(y_limits[1], float(np.nanmax(y_line)) + 0.5)
@@ -1044,11 +1066,19 @@ class FilteringDiagnosticsMixin:
             label=f"Mean Blank / Mean QC <= {blank_qc_ratio_tol:.2f}",
         )
 
+        undetected = int(blank_safe.reindex(df_plot.index).isna().sum())
+        omitted = len(qc_values.index.difference(df_plot.index))
+        x_label = "log2(Mean QC + 1)"
+        y_label = "log2(Mean Blank + 1)"
+        if omitted:
+            x_label += f"\nUnplottable pairs omitted (n={omitted:,})"
+        if undetected:
+            y_label += f"\nUndetected at zero (n={undetected:,})"
         self._apply_standard_format(
             ax=current_ax,
             title="Blank/QC Check",
-            xlabel="log2(Mean QC + 1)",
-            ylabel="log2(Mean Blank + 1)",
+            xlabel=x_label,
+            ylabel=y_label,
             append_stage=False,
         )
 
@@ -1076,34 +1106,35 @@ class FilteringDiagnosticsMixin:
                 markersize=pu.DEFAULT_LEGEND_MARKER_SIZE,
                 label="Filtered",
             ),
-            mlines.Line2D([], [], color="none", label="Feature type"),
-            mlines.Line2D(
-                [],
-                [],
-                marker="o",
-                linestyle="",
-                color="0.35",
-                markeredgecolor="k",
-                markeredgewidth=pu.DEFAULT_MARKER_EDGEWIDTH,
-                markersize=pu.DEFAULT_LEGEND_MARKER_SIZE,
-                label="R-route",
-            ),
-            mlines.Line2D(
-                [],
-                [],
-                marker="X",
-                linestyle="",
-                color="0.35",
-                markeredgecolor="k",
-                markeredgewidth=pu.DEFAULT_MARKER_EDGEWIDTH,
-                markersize=pu.DEFAULT_LEGEND_MARKER_SIZE,
-                label="S-route",
-            ),
         ]
+        legend_handles.append(
+            mlines.Line2D([], [], color="none", label="Quality group")
+        )
+        for group, marker in (
+            ("R-route", "o"),
+            ("S-route", "X"),
+            ("UNCLASSIFIED", "o"),
+        ):
+            if df_plot["Feature Type"].eq(group).any():
+                legend_handles.append(
+                    mlines.Line2D(
+                        [],
+                        [],
+                        marker=marker,
+                        linestyle="",
+                        color="0.35",
+                        markeredgecolor="k",
+                        markeredgewidth=pu.DEFAULT_MARKER_EDGEWIDTH,
+                        markersize=pu.DEFAULT_LEGEND_MARKER_SIZE,
+                        label="Quality-only"
+                        if group == "UNCLASSIFIED"
+                        else group,
+                    )
+                )
         current_ax.legend(handles=legend_handles)
         self._format_multi_legends(
             ax=current_ax,
-            group_titles=["Status", "Feature type"],
+            group_titles=["Status", "Quality group"],
             loc=(
                 "upper left"
                 if article_compact
@@ -1140,22 +1171,42 @@ class FilteringDiagnosticsMixin:
             return fig
         return current_ax
 
+    def _screened_qc_rsd(self):
+        """Return finite post-Blank RSDs from the saved quality-screen
+        population.
+        """
+        rsd = self.audit_tables.get("qc_rsd_all", pd.Series(dtype=float))
+        if rsd is None:
+            rsd = pd.Series(dtype=float)
+        if self.audit_tables.get("quality_filter_mode") == "quality_only":
+            label = "Quality-only input features"
+        elif (
+            self.audit_tables.get(
+                "rescued_qc_rsd_policy",
+                (
+                    "evaluate"
+                    if self.audit_tables.get("quality_joint_test_routing")
+                    else "exempt"
+                ),
+            )
+            == "evaluate"
+        ):
+            label = "R- and S-route features"
+        else:
+            label = "R-route features"
+            rsd = rsd.loc[
+                rsd.index.intersection(self.audit_tables.get("idx_mar", []))
+            ]
+        return rsd.loc[np.isfinite(rsd)], label
+
     def _plot_rsd_dist(
         self,
-        idx_mar: pd.Index | list[object],
         ax: plt.Axes | None = None,
         article_compact: bool = False,
     ) -> plt.Figure | plt.Axes | None:
+        """Plot QC-RSDs for every evaluable feature subject to the saved
+        policy.
         """
-        Plot the R-route-only QC-RSD distribution used for reproducibility
-        filtering.
-        """
-        qc_rsd_all = self.audit_tables.get("qc_rsd_all")
-        if qc_rsd_all is None or qc_rsd_all.empty:
-            return None if ax is None else ax
-
-        if not isinstance(idx_mar, pd.Index):
-            idx_mar = pd.Index(idx_mar)
 
         if ax is None:
             fig, current_ax = plt.subplots(
@@ -1169,25 +1220,28 @@ class FilteringDiagnosticsMixin:
         pu.mark_preserve_alpha(current_ax)
 
         qc_rsd_tol = self.payload.qc_rsd_tolerance
-        quality_only = (
-            self.audit_tables.get("quality_filter_mode") == "quality_only"
-        )
-        mar_rsd = qc_rsd_all.loc[
-            qc_rsd_all.index.intersection(idx_mar)
-        ].dropna()
-        if mar_rsd.empty:
+        screened, scope = self._screened_qc_rsd()
+        if screened.empty:
             current_ax.axis("off")
+            current_ax.text(
+                0.5,
+                0.5,
+                "No evaluable QC-RSD",
+                ha="center",
+                va="center",
+                transform=current_ax.transAxes,
+            )
             return fig if ax is None else current_ax
 
-        max_rsd = float(mar_rsd.max())
+        max_rsd = max(float(screened.max()), qc_rsd_tol, 1e-12)
         bin_edges = np.linspace(0, max_rsd, 50)
         mar_color = pu.get_equivalent_hex(pu.PRIMARY_ACCENT_COLOR, alpha=1.0)
 
         sns.histplot(
-            x=mar_rsd,
+            x=screened,
             color=mar_color,
             bins=bin_edges,
-            kde=True,
+            kde=screened.nunique() > 1,
             ax=current_ax,
             legend=False,
             edgecolor="k",
@@ -1206,11 +1260,7 @@ class FilteringDiagnosticsMixin:
                 facecolor=mar_color,
                 edgecolor="k",
                 linewidth=pu.DEFAULT_AXIS_LINEWIDTH,
-                label=(
-                    "Quality-only input features"
-                    if quality_only
-                    else "R-route features"
-                ),
+                label=f"{scope} (n={len(screened):,})",
             ),
         ]
 

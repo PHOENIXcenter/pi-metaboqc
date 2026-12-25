@@ -15,11 +15,11 @@ from numba import njit, prange
 from sklearn.base import clone
 from sklearn.compose import TransformedTargetRegressor
 from sklearn.ensemble import RandomForestRegressor
-from sklearn.model_selection import KFold
 from sklearn.pipeline import Pipeline
 
 from ...constants import DEFAULT_RANDOM_SEED
 from .methods import CORRECTION_METHODS
+from .execution import run_full_fit, run_oof_validation, execute_oof_folds
 
 FitPredictCallable = Callable[[np.ndarray, np.ndarray, np.ndarray], np.ndarray]
 CorrectionModel = (
@@ -30,36 +30,36 @@ CorrectionModel = (
 )
 
 
-def _split_rlsc_robust_label(method: object) -> tuple[str, bool | None]:
-    """Split optional QC-RLSC robustness markers from a method label."""
-    method_text = str(method).strip()
-    match = re.search(
-        r"\s*\(\s*robust\s*=\s*(true|false)\s*\)\s*$", method_text, re.I
-    )
-    if match is not None:
-        return method_text[: match.start()].strip(), match.group(
-            1
-        ).lower() == "true"
+def _reject_legacy_robust_rlsc(method: object) -> None:
+    """Reject the retired public ``robust QC-RLSC`` method identifier.
 
-    match = re.match(r"^\s*robust\s+(.+?)\s*$", method_text, re.I)
-    if match is not None:
-        return match.group(1).strip(), True
-    return method_text, None
+    Robust rLOESS is a different algorithmic contract from qcrlscR QC-RLSC.
+    Keeping the old spelling resolvable made it too easy for reports and
+    serialized candidates to claim that the two methods were variants of one
+    estimator. Method normalization rejects the old spelling; there is no
+    automatic configuration migration to the distinct MetaNorm method.
+    """
+    text = str(method).strip().lower()
+    if (
+        text.startswith("robust qc-rlsc")
+        or text.startswith("robust qcrlsc")
+        or "(robust=true)" in text.replace(" ", "")
+    ):
+        raise ValueError(
+            "The public method 'robust QC-RLSC' was retired because it is "
+            "a distinct MetaNorm rLOESS workflow. Use 'MetaNorm-rLOESS'."
+        )
 
 
 def _format_correction_method_label(method: object) -> str:
     """Return the concise canonical display label for correction methods."""
-    base_text, robust = _split_rlsc_robust_label(method)
-    canonical = _normalize_correction_method(base_text)
-    if robust is not None and canonical == "QC-RLSC":
-        return "robust QC-RLSC" if robust else "QC-RLSC"
-    return canonical
+    return _normalize_correction_method(method)
 
 
 def _normalize_correction_method(method: object) -> str:
     """Normalize correction method aliases to canonical public names."""
-    method_text, _ = _split_rlsc_robust_label(method)
-    return CORRECTION_METHODS.canonicalize(method_text, strict=False)
+    _reject_legacy_robust_rlsc(method)
+    return CORRECTION_METHODS.canonicalize(method, strict=False)
 
 
 def _parse_correction_candidate(
@@ -76,9 +76,6 @@ def _parse_correction_candidate(
         candidate_params = {}
         method = _normalize_correction_method(raw_method)
         label = _format_correction_method_label(raw_method)
-    _, label_robust = _split_rlsc_robust_label(label)
-    if method == "QC-RLSC" and label_robust is not None:
-        candidate_params.setdefault("robust", label_robust)
     return method, label, candidate_params
 
 
@@ -97,11 +94,17 @@ def fit_predict_intra_batch_safely(
     x_all: np.ndarray,
     cv_folds: int = 5,
     random_state: int = DEFAULT_RANDOM_SEED,
+    *,
+    fold_ids: np.ndarray | None = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Return both continuous full baseline and OOF baseline for metrics."""
+    """Compatibility helper using the shared split and execution contract.
+
+    Production regression dispatch supplies its own common sample manifest;
+    this standalone helper accepts the QC subset of that same fold vector.
+    """
     n_qc = len(y_qc)
-    pred_qc_oof = np.zeros(n_qc)
-    safe_folds = min(cv_folds, n_qc)
+    pred_qc_oof = np.full(n_qc, np.nan)
+    diagnostics = {}
 
     def _run_model(
         x_train: np.ndarray, y_train: np.ndarray, x_test: np.ndarray
@@ -112,21 +115,40 @@ def fit_predict_intra_batch_safely(
             return model.predict(x_test)
         return base_model(x_train, y_train, x_test)
 
-    if safe_folds < 3:
-        pred_all_full = _run_model(x_qc, y_qc, x_all)
-        # Training predictions are not cross-validation evidence.
-        pred_qc_oof = np.full(n_qc, np.nan)
-        return pred_all_full, pred_qc_oof
+    pred_all_full = run_full_fit(
+        lambda: _run_model(x_qc, y_qc, x_all), diagnostics
+    )
 
-    kf = KFold(n_splits=safe_folds, shuffle=True, random_state=random_state)
-    for train_idx, test_idx in kf.split(x_qc):
-        pred_qc_oof[test_idx] = _run_model(
-            x_train=x_qc[train_idx],
-            y_train=y_qc[train_idx],
-            x_test=x_qc[test_idx],
+    def validate():
+        folds = (
+            np.full(n_qc, -1, dtype=int)
+            if fold_ids is None
+            else np.asarray(fold_ids)
+        )
+        if folds.shape != (n_qc,) or folds.dtype.kind not in "iu":
+            raise ValueError("LOESS fold_ids must be aligned integers.")
+        if not np.any(folds >= 0):
+            diagnostics.update(
+                oof_status="unavailable", oof_seconds=0.0, folds=[]
+            )
+            return None
+
+        def predict(fold):
+            train, held = folds != fold, folds == fold
+            if train.sum() < 4:
+                raise ValueError(
+                    "At least four training QC observations are required."
+                )
+            return _run_model(x_qc[train], y_qc[train], x_qc[held])
+
+        def accept(fold, prediction):
+            pred_qc_oof[folds == fold] = prediction
+
+        execute_oof_folds(
+            folds, predict, accept_fold=accept, diagnostics=diagnostics
         )
 
-    pred_all_full = _run_model(x_train=x_qc, y_train=y_qc, x_test=x_all)
+    run_oof_validation(validate, diagnostics)
 
     return pred_all_full, pred_qc_oof
 
@@ -359,46 +381,33 @@ def _numba_batch_qc_rlsc_per_feature_spans(
 
 
 def _select_loess_span_oof(
-    x_qc: np.ndarray,
-    y_qc: np.ndarray,
-    span_grid: tuple[float, ...],
-    max_iter: int,
-    degree: int,
-    cv_folds: int,
-    fallback_span: float,
-    min_qc: int,
-    random_state: int,
+    x_qc,
+    y_qc,
+    span_grid,
+    max_iter,
+    degree,
+    cv_folds,
+    fallback_span,
+    min_qc,
+    random_state,
 ) -> float:
-    """Select a span using QC-only OOF mean squared error."""
-    valid = np.isfinite(x_qc) & np.isfinite(y_qc)
-    x_qc = x_qc[valid]
-    y_qc = y_qc[valid]
-    if len(y_qc) < max(3, min_qc):
-        return fallback_span
-    n_splits = min(max(2, int(cv_folds)), len(y_qc))
-    kf = KFold(n_splits=n_splits, shuffle=True, random_state=random_state)
-    best_span = fallback_span
-    best_error = np.inf
-    for span in span_grid:
-        predictions = np.full(len(y_qc), np.nan, dtype=float)
-        for train_idx, test_idx in kf.split(x_qc):
-            predictions[test_idx] = _numba_loess_robust(
-                x_qc[train_idx],
-                y_qc[train_idx],
-                x_qc[test_idx],
-                span,
-                max_iter,
-                degree,
-            )
-        valid_pred = np.isfinite(predictions)
-        if valid_pred.any():
-            error = float(
-                np.mean((predictions[valid_pred] - y_qc[valid_pred]) ** 2)
-            )
-            if error < best_error:
-                best_error = error
-                best_span = span
-    return best_span
+    """Legacy private signature; ordinary QC-RLSC now uses trace-based GCV.
+
+    Grid, folds and seed no longer define the optimization objective.  They
+    remain accepted here for callers upgrading from the former private helper.
+    """
+    from .loess_gcv import select_loess_span
+
+    if max_iter:
+        raise ValueError(
+            "Ordinary LOESS GCV does not support robust reweighting."
+        )
+    valid = np.isfinite(x_qc) & np.isfinite(y_qc) & (np.asarray(y_qc) > 0)
+    if valid.sum() < 4:
+        return float(fallback_span)
+    return select_loess_span(
+        np.asarray(x_qc)[valid], np.asarray(y_qc)[valid], degree=degree
+    )[0]
 
 
 def _select_batch_loess_spans(

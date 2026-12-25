@@ -6,9 +6,12 @@ then builds the report input. Every processing and assessment call returns a
 ``StageResult``; the pipeline keeps stage tables, results, assessments, and
 metrics in explicit mappings. With no ``output_dir`` it performs the complete
 calculation in memory and skips filesystem export, plotting, and reporting.
+The pipeline dispatches mask sensitivity after imputation and reweights the
+completed AUTO scorecards before report compilation.
 """
 
 from dataclasses import dataclass, field
+from collections.abc import Mapping
 from datetime import datetime
 import os
 from pathlib import Path
@@ -19,7 +22,7 @@ from loguru import logger
 
 from ._version import __version__
 from .core import MetaboDataset
-from .config import validate_pipeline_params
+from .config import WeightSensitivityConfig, validate_pipeline_params
 from .io import ensure_directory
 from .runtime import log_execution_time
 from .reporting import ReportInput
@@ -31,6 +34,47 @@ from .processing.correction import SignalCorrector
 from .processing.imputation import MissingValueImputer
 from .processing.normalization import DataNormalizer
 from .processing.stage import StageResult
+
+
+_AUTO_STAGES = {
+    "correction": ("signal_correction", "03_Corrected_Data"),
+    "imputation": ("missing_value_imputation", "05_Imputation"),
+    "normalization": ("normalization", "06_Normalized_Data"),
+}
+
+
+def run_weight_sensitivity(
+    stage_results: Mapping[str, StageResult | None],
+    *,
+    output_dir: str | Path | None = None,
+    config: Mapping[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Re-rank the frozen AUTO scorecards of completed pipeline stages.
+
+    Supply the stage-result mapping used by the report and, optionally, the
+    pipeline output root and its WeightSensitivity configuration. An explicit
+    call runs the configured stages regardless of the automatic enable flag.
+    Deferred stages have no result and are omitted. Attach each analysis to
+    its original StageResult so subsequent report generation can include it.
+    """
+    from .statistics.sensitivity_output import run_stage_weight_sensitivity
+
+    settings = WeightSensitivityConfig.model_validate(config or {})
+    analyses = {}
+    for stage in settings.stages:
+        key, folder = _AUTO_STAGES[stage]
+        result = stage_results.get(key)
+        if result is not None:
+            result.weight_sensitivity = run_stage_weight_sensitivity(
+                result,
+                stage=stage,
+                config={"step": settings.step},
+                output_dir=Path(output_dir) / folder
+                if output_dir is not None
+                else None,
+            )
+            analyses[stage] = result.weight_sensitivity
+    return analyses
 
 
 @dataclass
@@ -49,30 +93,206 @@ class PipelineResult:
 
     @property
     def data(self) -> MetaboDataset:
-        """Return the final normalized matrix as the primary pipeline output."""
-        return self.stage_tables["normalized"]
+        """Return normalized data, or the imputed matrix when target gaps
+        remain.
+        """
+        if "normalized" in self.stage_tables:
+            return self.stage_tables["normalized"]
+        return self.stage_tables["imputed"]
+
+    @property
+    def weight_sensitivity(self) -> dict[str, dict[str, Any]]:
+        """Return enabled stage analyses without copying frozen scorecards."""
+        return {
+            stage: result.weight_sensitivity
+            for stage, (key, _) in _AUTO_STAGES.items()
+            if (result := self.stage_results.get(key)) is not None
+            and result.weight_sensitivity is not None
+        }
+
+    @property
+    def mask_sensitivity(self) -> dict[str, Any] | None:
+        """Return the optional Step 05 artificial mask sensitivity tables."""
+        result = self.stage_results.get("missing_value_imputation")
+        return result.mask_sensitivity if result is not None else None
+
+
+def normalization_skip_reason(
+    imputation_result: StageResult[MetaboDataset],
+) -> str | None:
+    """Explain a deferred normalization using the imputer's target-cell
+    audit.
+    """
+    routing = imputation_result.audit.metrics.get("missingness_routing", {})
+    count = routing.get("retained_target_na_count", 0)
+    if count:
+        entries = imputation_result.audit.route_entries
+        retained = entries.loc[entries["action"].eq("retained_na")]
+        affected = retained["feature"].nunique()
+        explanation = ""
+        if routing.get("policy") == "joint_tests":
+            deferred = retained["reason"].str.startswith("joint_tests_").sum()
+            explanation = (
+                f"The paired Subject tests deferred {deferred} original "
+                "cell(s) for sensitivity analysis. "
+            )
+        return (
+            f"Imputation retained {count} missing QC or Subject target cell(s) "
+            f"across {affected} feature(s). "
+            f"{explanation}"
+            "Normalization requires a complete target matrix. "
+            "The imputation cell audit lists the affected features and samples."
+        )
+    return None
+
+
+def compile_stage_report(
+    stage_results: Mapping[str, StageResult],
+    assessments: Mapping[str, StageResult],
+    params: Mapping[str, Any],
+    output_dir: str | Path | None = None,
+    *,
+    export_pdf: bool = True,
+) -> tuple[ReportInput, bool]:
+    """Assemble completed stages in processing order and optionally write their
+    report.
+    """
+    pipeline_metrics = {
+        key: result.audit.metrics for key, result in stage_results.items()
+    }
+    if "normalization" not in stage_results:
+        reason = normalization_skip_reason(
+            stage_results["missing_value_imputation"]
+        )
+        pipeline_metrics["normalization"] = {
+            "execution_status": "not_run",
+            "reason": reason,
+        }
+
+    correction_keys = {
+        "Intra-batch corrected": "intra_batch_correction",
+        "Inter-batch corrected": "inter_batch_correction",
+    }
+    qa_metrics = {}
+    qa_audits = {}
+    for key, result in assessments.items():
+        audit = result.audit
+        if key.startswith("signal_correction/"):
+            name = key.split("/", 1)[1]
+            qa_metrics[correction_keys.get(name, "global_correction")] = (
+                audit.metrics
+            )
+        else:
+            name = (
+                key
+                if audit.skipped
+                else audit.plot_payload.data.context.pipeline_stage or key
+            )
+            qa_metrics[key] = audit.metrics
+        if not audit.skipped:
+            qa_audits[name] = audit
+
+    raw = stage_results["raw_dataset"]
+    resolved_config = dict(params)
+    weights_run = {
+        name: stage_results[key].weight_sensitivity
+        for name, (key, _) in _AUTO_STAGES.items()
+        if key in stage_results
+        and stage_results[key].weight_sensitivity is not None
+    }
+    if weights_run and not params.get("WeightSensitivity", {}).get("enabled"):
+        resolved_config["WeightSensitivity"] = {
+            **params.get("WeightSensitivity", {}),
+            "enabled": True,
+            "stages": list(weights_run),
+        }
+        steps = {payload.get("step") for payload in weights_run.values()}
+        if len(steps) == 1 and None not in steps:
+            resolved_config["WeightSensitivity"]["step"] = steps.pop()
+    elif not weights_run and params.get("WeightSensitivity", {}).get("enabled"):
+        resolved_config["WeightSensitivity"] = {
+            **params["WeightSensitivity"],
+            "enabled": False,
+        }
+    mask_run = (
+        stage_results["missing_value_imputation"].mask_sensitivity is not None
+    )
+    if mask_run != bool(
+        params.get("MissingValueImputer", {}).get("mask_sensitivity")
+    ):
+        resolved_config["MissingValueImputer"] = {
+            **params.get("MissingValueImputer", {}),
+            "mask_sensitivity": mask_run,
+        }
+    folder = "07_Report_Summary"
+    assets = {}
+    if output_dir is not None:
+        assets = ru.VisualAssetReporter(
+            base_dir=str(output_dir)
+        ).compile_assessor_report(
+            audits=qa_audits,
+            stage_results=stage_results,
+            report_folder=folder,
+            is_multi_batch=raw.data.is_multi_batch,
+        )
+    report = ReportInput(
+        pipeline_metrics=pipeline_metrics,
+        qa_metrics=qa_metrics,
+        resolved_config=resolved_config,
+        metadata={
+            "date": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "version": __version__,
+            "mode": raw.audit.metrics.get("mode", "N/A"),
+            "is_multi_batch": raw.data.is_multi_batch,
+        },
+        asset_manifest=assets,
+    )
+    if output_dir is None:
+        return report, False
+    reporter = ru.NarrativeStatsReporter(base_dir=str(output_dir))
+    reporter.generate_markdown(report, report_folder=folder)
+    generated = export_pdf and bool(
+        reporter.export_report(pdf_engine="weasyprint")
+    )
+    return report, generated
 
 
 @log_execution_time
-def run_pipeline(
+def _run_pipeline(
     meta_df: pd.DataFrame,
     int_df: pd.DataFrame,
     params: dict,
     output_dir: str | Path | None = None,
+    *,
+    weight_sensitivity: bool | None = None,
+    mask_sensitivity: bool | None = None,
 ) -> PipelineResult:
     """Run the complete pi-metaboqc pipeline.
 
     Executes dataset construction, QA checkpoints, the three explicit
     filtering actions, signal correction, missingness-aware imputation,
-    normalization, and optional report generation. Omitting ``output_dir``
-    still performs every calculation but skips all table, figure, and report
-    side effects while returning the same structured in-memory result.
+    normalization when target cells are complete, and optional reporting.
+    If target gaps remain under the selected policy, the last matrix is the
+    imputed matrix
+    and the report records why normalization was deferred. Omitting
+    ``output_dir`` returns these products in memory.
 
     Args:
         meta_df (pd.DataFrame): The metadata pandas DataFrame.
         int_df (pd.DataFrame): The intensity pandas DataFrame.
         params (dict): The pipeline parameters dict.
         output_dir: Optional root directory for exported artifacts.
+        weight_sensitivity: Optional override of ``WeightSensitivity.enabled``.
+            None follows TOML/JSON; True enables and False disables the
+            analysis.
+            The configured step and stage subset are preserved. Enabled AUTO
+            stages reuse their own scores, returning analyses through
+            ``PipelineResult.weight_sensitivity`` and saving dashboards in
+            their ordinary stage directories when output_dir is provided.
+        mask_sensitivity: Optional override of
+            ``MissingValueImputer.mask_sensitivity``.
+            Refit the imputation candidates on additional artificial masks and
+            return diagnostics through ``PipelineResult.mask_sensitivity``.
 
     Returns:
         Structured stage tables, diagnostics, metrics, and report status.
@@ -82,7 +302,21 @@ def run_pipeline(
     # Normalize the in-memory configuration through the same strict schema as
     # TOML/JSON loading. This makes old section names and misspelled fields
     # fail before any stage starts and guarantees one precedence surface.
+    if weight_sensitivity is not None and not isinstance(
+        weight_sensitivity, bool
+    ):
+        raise TypeError("weight_sensitivity must be True, False, or None.")
+    if mask_sensitivity is not None and not isinstance(mask_sensitivity, bool):
+        raise TypeError("mask_sensitivity must be True, False, or None.")
     params = validate_pipeline_params(params)
+    if weight_sensitivity is not None:
+        # Validation produces a detached configuration. An execution override
+        # must not mutate the caller's dictionary or reset precision/stages.
+        params["WeightSensitivity"]["enabled"] = weight_sensitivity
+    if mask_sensitivity is not None:
+        params.setdefault("MissingValueImputer", {})["mask_sensitivity"] = (
+            mask_sensitivity
+        )
 
     # =========================================================================
     # Step 00: Environment Initialization
@@ -103,9 +337,7 @@ def run_pipeline(
     def stage_dir(name: str) -> Path | None:
         """Resolve a stage artifact directory without creating it eagerly."""
         return (
-            Path(os.path.join(root_dir, name))
-            if root_dir is not None
-            else None
+            Path(os.path.join(root_dir, name)) if root_dir is not None else None
         )
 
     stage_results: dict[str, StageResult[Any]] = {}
@@ -136,7 +368,6 @@ def run_pipeline(
     raw_data = raw_result.data
     stage_results["raw_dataset"] = raw_result
     stage_tables["raw"] = raw_data
-    is_multi_batch_flag = raw_data.is_multi_batch
 
     # =========================================================================
     # QA-Step 01: Quality Assessment of Raw Data
@@ -208,8 +439,9 @@ def run_pipeline(
     # Step 03: Signal Drift & Batch Effect Correction
     # **Purpose & Function**:
     # Evaluates one configured QC-anchored/global method or, in `Auto` mode,
-    # compares SERRF, RUV-III, WaveICA 2.0, standard/robust QC-RLSC, and
-    # QC-SVR using QC-RSD and sample-structure criteria. QC-RLSC, QC-SVR,
+    # compares SERRF, RUV-III, WaveICA 2.0, QC-RLSC, MetaNorm-rLOESS, QC-SVR,
+    # MetaNorm-rGAM, MetaNorm-tGAM, TIGER, Cubic spline, and batch QC-RFSC
+    # using the correction scorecard. QC-RLSC, QC-SVR,
     # and QC-RFSC fit feature-wise drift from QC samples; multi-batch runs
     # also evaluate batch alignment where applicable. Only the selected
     # method's stage matrices cross the StageResult boundary; candidate
@@ -218,7 +450,7 @@ def run_pipeline(
     # corrections in output.
     # =========================================================================
     logger.info("Step 03: Signal Drift & Batch Effect Correction...")
-    step3_dir = stage_dir("03_Corrected_Data")
+    step3_dir = stage_dir(_AUTO_STAGES["correction"][1])
     sc_engine = SignalCorrector(data=mv_filter_data, pipeline_params=params)
     correction_result = sc_engine.run_signal_correction(output_dir=step3_dir)
     corrected_stages = correction_result.data
@@ -237,7 +469,6 @@ def run_pipeline(
     # =========================================================================
     logger.info("QA-Step 03: Quality Assessment of Signal Corrected Data...")
     qa_step3_dir = stage_dir("QA_03_Corrected_Data")
-    qa_results_dict = {}
     for stage_name, stage_data in corrected_stages.items():
         logger.info(
             f"QA-Step 03: Quality Assessment for corrected stage "
@@ -253,17 +484,16 @@ def run_pipeline(
                 else None
             )
         )
-        qa_results_dict[stage_name] = qa_corr_result
         assessments[f"signal_correction/{stage_name}"] = qa_corr_result
 
     # =========================================================================
     # Step 04: Low-Quality Feature Filtering
     # **Purpose & Function**:
     # Uses the previous pass's explicit R/S-route labels. It first removes
-    # features whose mean Blank/QC ratio exceeds its tolerance, then removes
-    # technically irreproducible R-route features whose QC RSD exceeds its
-    # tolerance. S-route features bypass the RSD screen; both checks and
-    # their drop reasons are retained in the StageResult audit table.
+    # features whose mean Blank/QC ratio exceeds its tolerance. The QC-RSD
+    # screen applies to R-route features and to S-route features when
+    # rescued_qc_rsd_policy resolves to "evaluate". The audit table records
+    # both checks, any exemption and the resulting retention decision.
     # =========================================================================
     logger.info("Step 04: Low-Quality Feature Filtering...")
     step4_dir = stage_dir("04_Quality_Filtered")
@@ -301,20 +531,18 @@ def run_pipeline(
     # =========================================================================
     # Step 05: Missing Value Imputation
     # **Purpose & Function**:
-    # Applies operational routes to non-Blank samples. S-route uses QRILC
-    # or row-, column-, or global low-value constants. R-route uses
-    # KNN, LLS, BPCA, MinProb, Median, or `Auto`; Auto benchmarks reconstruction
-    # candidates with stratified masking, reconstruction/distribution metrics,
-    # and sample-structure preservation before applying the selected method.
-    # Blank columns are preserved without imputation, and the stage records a
-    # skipped result when no target values are missing.
+    # Route each target gap using its origin, role, batch, observed support
+    # and declared censoring evidence. AUTO compares candidate reconstructions
+    # of held-out observations. Blank columns are preserved.
     # =========================================================================
     logger.info("Step 05: Missing Value Imputation...")
-    step5_dir = stage_dir("05_Imputation")
+    step5_dir = stage_dir(_AUTO_STAGES["imputation"][1])
     imp_engine = MissingValueImputer(
         data=low_quality_filter_data, pipeline_params=params
     )
     imputation_result = imp_engine.run_imputation(output_dir=step5_dir)
+    if params["MissingValueImputer"]["mask_sensitivity"]:
+        imp_engine.run_mask_sensitivity(imputation_result, output_dir=step5_dir)
     imputed_data = imputation_result.data
     stage_results["missing_value_imputation"] = imputation_result
     stage_tables["imputed"] = imputed_data
@@ -344,31 +572,23 @@ def run_pipeline(
     # Blank samples are permanently excluded from the normalized output, and
     # the Auto passport is kept in the processing StageResult and optional CSV.
     # =========================================================================
-    logger.info("Step 06: Data Normalization...")
-    step6_dir = stage_dir("06_Normalized_Data")
-    norm_engine = DataNormalizer(imputed_data, pipeline_params=params)
-    normalization_result = norm_engine.run_normalization(output_dir=step6_dir)
-    normalized_data = normalization_result.data
-    stage_results["normalization"] = normalization_result
-    stage_tables["normalized"] = normalized_data
+    skip_reason = normalization_skip_reason(imputation_result)
+    if skip_reason:
+        logger.info(f"Step 06 deferred. {skip_reason}")
+    else:
+        logger.info("Step 06: Data Normalization...")
+        norm_engine = DataNormalizer(imputed_data, pipeline_params=params)
+        normalization_result = norm_engine.run_normalization(
+            output_dir=stage_dir(_AUTO_STAGES["normalization"][1])
+        )
+        normalized_data = normalization_result.data
+        stage_results["normalization"] = normalization_result
+        stage_tables["normalized"] = normalized_data
 
-    # =========================================================================
-    # QA-Step 06: Quality Assessment of Normalized Data
-    # **Evaluation Logic**:
-    # Checks whether normalization reduced residual scale/batch effects while
-    # preserving sample structure and reference-feature behaviour. The
-    # normalized MetaboDataset carries its log/scale state explicitly, so
-    # scale-sensitive QA does not infer state from a DataFrame or stage name.
-    # RLE diagnostics and candidate scores belong to Step 06's processing
-    # Audit rather than this observational assessment.
-    # =========================================================================
-    logger.info("QA-Step 06: Quality Assessment of Normalized Data...")
-    qa_step6_dir = stage_dir("QA_06_Norm_Data")
-    qa_norm_engine = QualityAssessor(
-        data=normalized_data, pipeline_params=params
-    )
-    qa_norm_result = qa_norm_engine.run_assessment(output_dir=qa_step6_dir)
-    assessments["normalization"] = qa_norm_result
+        logger.info("QA-Step 06: Quality Assessment of Normalized Data...")
+        assessments["normalization"] = QualityAssessor(
+            data=normalized_data, pipeline_params=params
+        ).run_assessment(output_dir=stage_dir("QA_06_Norm_Data"))
 
     # =========================================================================
     # Step 07: Sequential Audit Report Compilation
@@ -382,113 +602,56 @@ def run_pipeline(
     # configured PDF output. Without an output folder, ReportInput remains
     # available but no report files are generated.
     # =========================================================================
-    # Dynamic QA Mapping
-    qa_corr_metrics = {}
-    stage_key_map = {
-        "Intra-batch corrected": "intra_batch_correction",
-        "Inter-batch corrected": "inter_batch_correction",
-        "SERRF": "global_correction",
-        "RUV-III": "global_correction",
-        "WaveICA 2.0": "global_correction",
-    }
-
-    for stage_name, result in qa_results_dict.items():
-        safe_key = stage_key_map.get(stage_name, "unknown_correction")
-        qa_corr_metrics[safe_key] = result.audit.metrics
-
-    # Assemble Final Metrics
-    pipeline_metrics_objs = {
-        "raw_dataset": stage_results["raw_dataset"].audit.metrics,
-        "sample_missing_value_filtering": sample_mv_result.audit.metrics,
-        "high_mv_feature_filtering": stage_results[
-            "high_mv_feature_filtering"
-        ].audit.metrics,
-        "signal_correction": stage_results["signal_correction"].audit.metrics,
-        "low_quality_feature_filtering": stage_results[
-            "low_quality_feature_filtering"
-        ].audit.metrics,
-        "missing_value_imputation": stage_results[
-            "missing_value_imputation"
-        ].audit.metrics,
-        "normalization": stage_results["normalization"].audit.metrics,
-    }
-
-    qa_metrics_objs = {
-        "raw_dataset": qa_raw_result.audit.metrics,
-        "high_mv_feature_filtering": qa_mv_filter_result.audit.metrics,
-        **qa_corr_metrics,
-        "low_quality_feature_filtering": (
-            qa_low_quality_filter_result.audit.metrics
-        ),
-        "missing_value_imputation": qa_imp_result.audit.metrics,
-        "normalization": qa_norm_result.audit.metrics,
-    }
-
-    report_input = ReportInput(
-        pipeline_metrics=pipeline_metrics_objs,
-        qa_metrics=qa_metrics_objs,
-        metadata={
-            "date": datetime.now().strftime("%Y-%m-%d %H:%M"),
-            "version": __version__,
-            "mode": raw_result.audit.metrics.get("mode", "N/A"),
-            "is_multi_batch": is_multi_batch_flag,
-        },
-        resolved_config=params,
+    if params["WeightSensitivity"]["enabled"]:
+        run_weight_sensitivity(
+            stage_results,
+            output_dir=root_dir,
+            config=params["WeightSensitivity"],
+        )
+    report_input, report_generated = compile_stage_report(
+        stage_results, assessments, params, root_dir
     )
-    report_generated = False
-    if root_dir is not None:
-        logger.info("Step 07: Sequential Audit Report Compilation...")
-        report_dir = "07_Report_Summary"
-
-        visual_rep = ru.VisualAssetReporter(base_dir=str(root_dir))
-        # Preserve processing order and distinguish batch-correction stages.
-        qa_audits = {
-            (
-                key.split("/", 1)[1]
-                if key.startswith("signal_correction/")
-                else (
-                    result.audit.plot_payload.data.context.pipeline_stage
-                    or key
-                )
-            ): result.audit
-            for key, result in assessments.items()
-            if not result.audit.skipped
-        }
-        asset_manifest = visual_rep.compile_assessor_report(
-            audits=qa_audits,
-            report_folder=report_dir,
-            is_multi_batch=is_multi_batch_flag,
-        )
-        report_input = ReportInput(
-            pipeline_metrics=pipeline_metrics_objs,
-            qa_metrics=qa_metrics_objs,
-            metadata=report_input.metadata,
-            resolved_config=params,
-            asset_manifest=asset_manifest,
-        )
-
-        logger.info(f"Initializing narrative reporter at workspace: {root_dir}")
-        md_reporter = ru.NarrativeStatsReporter(base_dir=str(root_dir))
-        md_reporter.generate_markdown(report_input, report_folder=report_dir)
-        report_generated = bool(
-            md_reporter.export_report(pdf_engine="weasyprint")
-        )
-    else:
-        logger.info(
-            "Skipping report compilation because no output directory was "
-            "requested. All report inputs remain available in PipelineResult."
-        )
 
     logger.success("PI-METABOQC PIPELINE COMPLETED SUCCESSFULLY.")
     pipeline_result = PipelineResult(
         stage_tables=stage_tables,
         stage_results=stage_results,
         assessments=assessments,
-        pipeline_metrics=pipeline_metrics_objs,
-        qa_metrics=qa_metrics_objs,
+        pipeline_metrics=report_input.pipeline_metrics,
+        qa_metrics=report_input.qa_metrics,
         report_input=report_input,
         output_dir=root_dir,
         report_generated=report_generated,
         filtering_results=filtering_results,
     )
     return pipeline_result
+
+
+def run_pipeline(
+    meta_df,
+    int_df,
+    params,
+    output_dir=None,
+    *,
+    weight_sensitivity=None,
+    mask_sensitivity=None,
+    checkpoint_dir=None,
+    resume=True,
+):
+    """Run the standard pipeline with optional trusted local stage checkpoints.
+
+    Explicit checkpoint_dir saves each computed StageResult atomically before
+    export and rendering. resume verifies stage inputs, settings and code before
+    reuse. Passing resume=False recomputes and replaces these checkpoints.
+    """
+    from .runtime.checkpoints import pipeline_checkpoints
+
+    with pipeline_checkpoints(checkpoint_dir, output_dir, resume):
+        return _run_pipeline(
+            meta_df,
+            int_df,
+            params,
+            output_dir,
+            weight_sensitivity=weight_sensitivity,
+            mask_sensitivity=mask_sensitivity,
+        )

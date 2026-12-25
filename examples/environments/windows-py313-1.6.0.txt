@@ -1,0 +1,23 @@
+# pi-metaboqc 1.6.0 | CPython 3.13.13 | Windows x86-64
+# Direct runtime dependencies only. Use with pip install -c from a checkout.
+CairoSVG==2.9.1
+ipython==9.19.1
+Jinja2==3.1.6
+joblib==1.6.0
+loguru==0.8.0
+matplotlib==3.11.2
+numba==0.68.1
+numpy==2.5.5
+pandas==3.1.2
+patchworklib==0.6.6
+plotnine==0.15.9
+psutil==7.2.2
+py-cpuinfo==9.0.0
+pydantic==2.14.4
+pypandoc==1.17
+scikit-learn==1.10.0
+scipy==1.18.1
+seaborn==0.13.2
+svgutils==0.3.4
+tabulate==0.10.0
+tqdm==4.70.2

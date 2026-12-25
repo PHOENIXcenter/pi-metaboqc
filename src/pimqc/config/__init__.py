@@ -13,6 +13,7 @@ from .schema import (
     PipelineConfig,
     QualityAssessorConfig,
     SignalCorrectorConfig,
+    WeightSensitivityConfig,
 )
 from .resolution import resolve_stage_config, validate_pipeline_params
 
@@ -24,6 +25,7 @@ __all__ = [
     "SignalCorrectorConfig",
     "DataNormalizerConfig",
     "MissingValueImputerConfig",
+    "WeightSensitivityConfig",
     "resolve_stage_config",
     "validate_pipeline_params",
 ]

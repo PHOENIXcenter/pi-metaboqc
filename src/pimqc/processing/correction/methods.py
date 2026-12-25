@@ -11,10 +11,26 @@ CORRECTION_METHODS = MethodRegistry(
     [
         MethodSpec("AUTO", "AUTO", aliases=("Auto",)),
         MethodSpec(
-            "Metanorm-rLOESS",
-            "Metanorm-rLOESS",
+            "MetaNorm-rLOESS",
+            "MetaNorm-rLOESS",
             handler_name="MetanormRLOESSCorrector",
-            supports_auto=False,
+        ),
+        MethodSpec(
+            "MetaNorm-rGAM",
+            "MetaNorm-rGAM",
+            handler_name="MetanormGAMCorrector",
+        ),
+        MethodSpec(
+            "MetaNorm-tGAM",
+            "MetaNorm-tGAM",
+            handler_name="MetanormGAMCorrector",
+        ),
+        MethodSpec("TIGER", "TIGER", handler_name="TIGERCorrector"),
+        MethodSpec(
+            "Cubic spline correction",
+            "Cubic spline correction",
+            aliases=("notame-spline",),
+            handler_name="CubicSplineCorrector",
         ),
         MethodSpec(
             "QC-RLSC",
@@ -22,6 +38,7 @@ CORRECTION_METHODS = MethodRegistry(
             aliases=("RLSC", "LOESS"),
             handler_name="RegressionCorrector",
         ),
+        MethodSpec("QC-RSC", "QC-RSC", handler_name="QCRSCCorrector"),
         MethodSpec(
             "QC-RFSC",
             "QC-RFSC",
@@ -39,7 +56,13 @@ CORRECTION_METHODS = MethodRegistry(
             "RUV-III",
             "RUV-III",
             aliases=("RUV", "RUV3"),
-            handler_name="RUVCorrector",
+            handler_name="OriginalRUVIIICorrector",
+        ),
+        MethodSpec(
+            "QC-RUV",
+            "QC-RUV",
+            aliases=("QCRUV", "RUV-III-Python", "legacy RUV-III"),
+            handler_name="QCRUVCorrector",
         ),
         MethodSpec(
             "WaveICA 2.0",

@@ -278,14 +278,13 @@ class CorrectionDiagnosticsMixin:
                 box_colors.extend([c_cv, c_full])
                 box_styles.extend(["--", "-"])
 
-                # Append asterisk strictly to the CV metric if it's the final
-                # stage
                 prefix = "* " if is_last else ""
                 medians_text.append(
-                    f"{prefix}{clean_name} (OOF): {cv_rsd.median() * 100:.2f}%"
+                    f"{clean_name} (OOF): {cv_rsd.median() * 100:.2f}%"
                 )
                 medians_text.append(
-                    f"{clean_name} (Full): {full_rsd.median() * 100:.2f}%"
+                    f"{prefix}{clean_name} (Full): "
+                    f"{full_rsd.median() * 100:.2f}%"
                 )
             else:
                 box_data.append(full_rsd.values)
@@ -316,8 +315,8 @@ class CorrectionDiagnosticsMixin:
         else:
             current_ax = ax
 
-        box_linewidth = 0.5 if article_compact else 1.0
-        median_linewidth = 0.7 if article_compact else 1.5
+        box_linewidth = pu.DEFAULT_AXIS_LINEWIDTH
+        median_linewidth = pu.DEFAULT_AXIS_LINEWIDTH
         box_width = 0.38 if article_compact else 0.50
         bp = current_ax.boxplot(
             box_data,
@@ -374,6 +373,12 @@ class CorrectionDiagnosticsMixin:
                     label="Full model",
                 ),
             ]
+            if not stage_oof_dfs:
+                legend_elements = [
+                    item
+                    for item in legend_elements
+                    if item.get_label() != "OOF model"
+                ]
             current_ax.legend(handles=legend_elements)
             legend_artist = self._format_single_legend(
                 ax=current_ax,
@@ -536,6 +541,388 @@ class CorrectionDiagnosticsMixin:
             )
         return current_ax
 
+    @staticmethod
+    def heldout_qc_pairs(
+        result: dict[str, Any],
+    ) -> tuple[np.ndarray, float, int] | None:
+        """Read observed pairs in percent and weight improvement on the original
+        support.
+
+        The scorer averages folds within batches, batches within features, then
+        features. Incomplete predictions stay in the denominator but have no
+        plotted OOF value. Never reconstruct an observed value from clipped
+        gain.
+        """
+        gain = result.get("heldout_qc_gain") or {}
+        if (
+            result.get("selection_mode") == "full_fallback"
+            or gain.get("status") != "available"
+        ):
+            return None
+        data = pd.DataFrame(gain.get("feature_evidence"))
+        keys = ["raw_qc_rsd", "heldout_qc_rsd"]
+        if data.empty or not {"feature_id", "batch", *keys}.issubset(data):
+            return None
+        pairs = data[keys].to_numpy(dtype=float)
+        valid = (
+            np.isfinite(pairs).all(axis=1)
+            & (pairs[:, 0] > 0)
+            & (pairs[:, 1] >= 0)
+        )
+        if "complete_prediction" in data:
+            valid &= data["complete_prediction"].eq(True).to_numpy()
+        if not valid.any():
+            return None
+        data["improved"] = valid & (pairs[:, 1] < pairs[:, 0])
+        by_batch = data.groupby(["feature_id", "batch"], sort=False)[
+            "improved"
+        ].mean()
+        improved = by_batch.groupby(level=0, sort=False).mean().mean()
+        return pairs[valid] * 100.0, float(improved), len(data)
+
+    def plot_heldout_qc_pairs(self, evidence, ax):
+        """Show matched raw and OOF QC-RSD for each feature, batch and fold."""
+        from matplotlib.ticker import (
+            LogLocator,
+            MaxNLocator,
+            NullLocator,
+            StrMethodFormatter,
+        )
+
+        pairs, improved, total = evidence
+        low, high = float(pairs.min()), float(pairs.max())
+        # Positive percentages commonly span several decades. A measured
+        # zero cannot appear on a logarithmic axis, so use linear axes then.
+        use_log = low > 0 and high / low >= 20.0
+        scale = "log" if use_log else "linear"
+        lo, hi = (low / 1.25, high * 1.25) if use_log else (0.0, high * 1.06)
+        extent = (lo, hi, lo, hi)
+        cells = ax.hexbin(
+            *pairs.T,
+            xscale=scale,
+            yscale=scale,
+            gridsize=33,
+            mincnt=1,
+            extent=np.log10(extent) if use_log else extent,
+            cmap=pu.custom_linear_cmap(
+                ["white", pu.PRIMARY_ACCENT_COLOR], cmin=0.3
+            ),
+            linewidths=0,
+            bins="log" if len(pairs) > 1 else None,
+            zorder=2,
+        )
+        pu.mark_preserve_alpha(cells)
+        ax.plot(
+            [lo, hi],
+            [lo, hi],
+            "--",
+            color=".25",
+            linewidth=pu.DEFAULT_GUIDE_LINEWIDTH,
+            zorder=3,
+        )
+        ax.set(xlim=(lo, hi), ylim=(lo, hi))
+        self._apply_standard_format(
+            ax,
+            title="Correction of held-out QCs",
+            xlabel="QC-RSD before correction (%)",
+            ylabel="QC-RSD after out-of-fold\ncorrection (%)",
+            append_stage=False,
+        )
+        for axis in (ax.xaxis, ax.yaxis):
+            if use_log:
+                ticks = LogLocator(subs=(1, 2, 5), numticks=100).tick_values(
+                    lo, hi
+                )
+                ticks = ticks[(ticks >= lo) & (ticks <= hi)]
+                if len(ticks) > 5:
+                    ticks = ticks[:: int(np.ceil(len(ticks) / 5))]
+                axis.set_ticks(ticks)
+                axis.set_minor_locator(NullLocator())
+                axis.set_major_formatter(StrMethodFormatter("{x:g}"))
+            else:
+                axis.set_major_locator(MaxNLocator(nbins=4))
+        note = f"Weighted proportion\nimproved = {improved:.1%}"
+        if len(pairs) < total:
+            note += f"\nComplete pairs = {len(pairs):,}/{total:,}"
+        al.add_auto_annotation(
+            ax=ax,
+            text=note,
+            occupancy_arrays=[pairs],
+            expand_axes=False,
+            fontsize=pu.DEFAULT_ANNOTATION_FONTSIZE,
+            bbox=pu.ai_ready_text_bbox(pad=0.2),
+        )
+        return ax
+
+    def plot_full_model_qc_performance(self, result, ax, show_legend=True):
+        """Compare baseline and final Full metrics from the candidate's saved
+        evidence.
+        """
+        from matplotlib.patches import Patch
+
+        rsd = result.get("stage_qc_rsd") or {}
+        final_stage = next(
+            (name for name in reversed(rsd) if name != "Original"), None
+        )
+        metrics = (
+            (rsd.get("Original"), rsd.get(final_stage), 100.0),
+            (
+                result.get("d_ratio_baseline"),
+                result.get("d_ratio_current_full"),
+                1.0,
+            ),
+        )
+        colors = ("tab:gray", pu.PRIMARY_ACCENT_COLOR)
+        edge = {"color": "black", "linewidth": pu.DEFAULT_AXIS_LINEWIDTH}
+        for i, (baseline, full, scale) in enumerate(metrics):
+            for value, off, color in zip(
+                (baseline, full), (-0.18, 0.18), colors
+            ):
+                array = np.asarray([] if value is None else value, dtype=float)
+                array = array[np.isfinite(array)] * scale
+                if array.size:
+                    ax.boxplot(
+                        array,
+                        positions=[i + off],
+                        widths=0.29,
+                        patch_artist=True,
+                        showfliers=False,
+                        manage_ticks=False,
+                        boxprops={
+                            "facecolor": color,
+                            "edgecolor": "black",
+                            "linewidth": pu.DEFAULT_AXIS_LINEWIDTH,
+                        },
+                        medianprops=edge,
+                        whiskerprops=edge,
+                        capprops=edge,
+                    )
+        self._apply_standard_format(
+            ax,
+            title="Full-model QC performance",
+            xlabel="",
+            ylabel="QC-RSD or D-ratio (%)",
+            append_stage=False,
+        )
+        ax.set_xticks([0.0, 1.0], ["QC-RSD", "D-ratio"])
+        ax.set_xlim(-0.5, 1.5)
+        if not ax.patches:
+            ax.text(
+                0.5,
+                0.5,
+                "No supported QC metrics",
+                ha="center",
+                va="center",
+                transform=ax.transAxes,
+            )
+        if show_legend:
+            legend = ax.legend(
+                handles=[
+                    Patch(
+                        facecolor=color,
+                        edgecolor="k",
+                        linewidth=pu.DEFAULT_AXIS_LINEWIDTH,
+                        label=label,
+                    )
+                    for color, label in zip(colors, ("Baseline", "Full model"))
+                ],
+                fontsize=pu.DEFAULT_LEGEND_FONTSIZE,
+            )
+            legend.get_frame().set_edgecolor("black")
+            legend.get_frame().set_linewidth(pu.DEFAULT_AXIS_LINEWIDTH)
+        return ax
+
+    @staticmethod
+    def paired_oof_values(result: dict[str, Any]) -> dict[str, np.ndarray]:
+        """Read the exact matched features used for agreement scoring."""
+        constraint = result.get("oof_constraint") or {}
+        evidence = constraint.get("feature_evidence")
+        if (
+            result.get("selection_mode") == "full_fallback"
+            or constraint.get("status") != "available"
+            or not evidence
+        ):
+            return {}
+        data = pd.DataFrame(evidence)
+        values = {}
+        for metric, label, factor in (
+            ("qc_rsd", "QC-RSD", 100.0),
+            ("d_ratio", "D-ratio", 1.0),
+        ):
+            keys = [f"full_{metric}", f"oof_{metric}"]
+            if not {"paired", *keys}.issubset(data):
+                continue
+            pairs = (
+                data.loc[data["paired"].eq(True), keys].to_numpy(dtype=float)
+                * factor
+            )
+            pairs = pairs[np.isfinite(pairs).all(axis=1)]
+            if pairs.size:
+                values[label] = pairs
+        return values
+
+    def plot_paired_oof_values(self, pairs, ax):
+        """Compare per-feature OOF/Full ratios, retaining genuine zero OOF
+        values.
+        """
+        from matplotlib.ticker import (
+            FixedLocator,
+            LogLocator,
+            MaxNLocator,
+            NullLocator,
+            StrMethodFormatter,
+        )
+
+        edge = {"color": "black", "linewidth": pu.DEFAULT_AXIS_LINEWIDTH}
+        ax.axhline(
+            1.0,
+            linestyle="--",
+            color=".25",
+            linewidth=pu.DEFAULT_GUIDE_LINEWIDTH,
+            zorder=0,
+        )
+        labels = []
+        for i, (label, values) in enumerate(pairs.items()):
+            full, held = values.T
+            with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+                ratios = held / full
+            ratios = ratios[(full > 0) & (held >= 0) & np.isfinite(ratios)]
+            if ratios.size:
+                # Use the same Tukey whiskers as the Full panel. Keep all
+                # observations in the quantiles, including extreme ratios
+                # from near-zero Full estimates, but omit flier markers.
+                ax.boxplot(
+                    ratios,
+                    positions=[i],
+                    widths=0.48,
+                    manage_ticks=False,
+                    patch_artist=True,
+                    showfliers=False,
+                    boxprops={
+                        "facecolor": pu.get_equivalent_hex(
+                            pu.PRIMARY_ACCENT_COLOR, alpha=0.40
+                        ),
+                        "edgecolor": "black",
+                        "linewidth": pu.DEFAULT_AXIS_LINEWIDTH,
+                    },
+                    medianprops=edge,
+                    whiskerprops=edge,
+                    capprops=edge,
+                )
+                median = float(np.median(ratios))
+                value = (
+                    f"{median:.2f}"
+                    if median == 0 or 0.01 <= median < 1000
+                    else f"{median:.2g}"
+                )
+                label += f"\nMedian {value}×"
+            else:
+                label += "\nUndefined"
+            if len(ratios) != len(full):
+                label += f"\n{len(ratios)}/{len(full)} defined"
+            labels.append(label)
+        self._apply_standard_format(
+            ax,
+            title="Full/OOF agreement",
+            xlabel="",
+            ylabel="Out-of-fold / full-model ratio",
+            append_stage=False,
+        )
+        ax.set_xticks(range(len(labels)), labels)
+        ax.set_xlim(-0.55, len(labels) - 0.45)
+        bottom, top = ax.dataLim.intervaly
+        if bottom > 0 and top > 1.5 * bottom:
+            ax.set_yscale("log", base=2)
+            # Powers of two alone can leave just one or two labeled ticks.
+            # Keep the equality line labeled when the boxes lie near 1.
+            if top / bottom <= 4:
+                ticks = MaxNLocator(
+                    nbins=5, steps=[1, 2, 2.5, 5, 10]
+                ).tick_values(bottom, top)
+                ticks = ticks[(ticks >= bottom) & (ticks <= top)]
+                ax.yaxis.set_major_locator(
+                    FixedLocator(np.union1d(ticks, [1.0]))
+                )
+            else:
+                ax.yaxis.set_major_locator(LogLocator(base=2, numticks=6))
+            ax.yaxis.set_minor_locator(NullLocator())
+            ax.yaxis.set_major_formatter(StrMethodFormatter("{x:g}"))
+        else:
+            ax.set_ylim(bottom=0.0)
+        return ax
+
+    @staticmethod
+    def paired_oof_box_stats(result: dict[str, Any]) -> list[dict]:
+        """Read saved OOF-minus-Full quantiles in percentage points."""
+        constraint = result.get("oof_constraint") or {}
+        if (
+            result.get("selection_mode") == "full_fallback"
+            or constraint.get("status") != "available"
+        ):
+            return []
+        deltas = constraint.get("directional_deltas") or {}
+        boxes = []
+        for metric, label in (("qc_rsd", "QC-RSD"), ("d_ratio", "D-ratio")):
+            saved = deltas.get(metric) or {}
+            box = {
+                key: su.finite_or_nan(saved.get(quantile))
+                for key, quantile in (
+                    ("whislo", "q10"),
+                    ("q1", "q25"),
+                    ("med", "median"),
+                    ("q3", "q75"),
+                    ("whishi", "q90"),
+                )
+            }
+            if all(np.isfinite(list(box.values()))):
+                boxes.append({"label": label, **box})
+        return boxes
+
+    def plot_paired_oof_differences(self, boxes, constraint, ax):
+        """Display signed differences on exactly the feature pairs used by the
+        scorer.
+        """
+        ax.axhline(0.0, linestyle="--", color="0.4", linewidth=0.7, zorder=0)
+        ax.bxp(
+            boxes,
+            widths=0.40,
+            patch_artist=True,
+            showfliers=False,
+            boxprops={
+                "facecolor": pu.get_equivalent_hex(
+                    pu.PRIMARY_ACCENT_COLOR, alpha=0.5
+                ),
+                "edgecolor": "black",
+                "linewidth": pu.DEFAULT_AXIS_LINEWIDTH,
+            },
+            medianprops={
+                "color": "black",
+                "linewidth": pu.DEFAULT_AXIS_LINEWIDTH,
+            },
+            whiskerprops={
+                "color": "black",
+                "linewidth": pu.DEFAULT_AXIS_LINEWIDTH,
+            },
+            capprops={"color": "black", "linewidth": pu.DEFAULT_AXIS_LINEWIDTH},
+            manage_ticks=False,
+        )
+        ax.set_xticks(range(1, len(boxes) + 1))
+        ax.set_xticklabels([box["label"] for box in boxes])
+        ax.set_xlim(0.4, len(boxes) + 0.6)
+        paired = constraint.get("paired_feature_count")
+        expected = constraint.get("expected_feature_count")
+        title = "Full/OOF agreement"
+        if paired is not None and expected is not None:
+            title += f"\n{paired}/{expected} features paired"
+        self._apply_standard_format(
+            ax,
+            title=title,
+            xlabel="Whiskers span P10–P90",
+            ylabel="OOF − Full (percentage points)",
+            append_stage=False,
+        )
+        return ax
+
     def plot_canonical_d_ratio_distribution(
         self,
         result: dict[str, Any],
@@ -548,12 +935,6 @@ class CorrectionDiagnosticsMixin:
 
         stages = (
             ("Before", "d_ratio_baseline", "tab:gray", "-"),
-            (
-                "OOF",
-                "d_ratio_current_oof",
-                pu.PRIMARY_ACCENT_COLOR,
-                "--",
-            ),
             (
                 "Full",
                 "d_ratio_current_full",
@@ -570,18 +951,16 @@ class CorrectionDiagnosticsMixin:
             values = result.get(key)
             if values is None:
                 continue
-            values = pd.Series(values, dtype=float).replace(
-                [np.inf, -np.inf], np.nan
-            ).dropna()
+            values = (
+                pd.Series(values, dtype=float)
+                .replace([np.inf, -np.inf], np.nan)
+                .dropna()
+            )
             if values.empty:
                 continue
             data.append(values.to_numpy(dtype=float))
             labels.append(label)
-            colors.append(
-                pu.get_equivalent_hex(
-                    color, alpha=0.33 if label == "OOF" else 1.0
-                )
-            )
+            colors.append(pu.get_equivalent_hex(color, alpha=1.0))
             styles.append(style)
 
         if not data:
@@ -594,19 +973,13 @@ class CorrectionDiagnosticsMixin:
                 va="center",
             )
         else:
-            paired = "OOF" in labels and "Full" in labels
-            positions = [
-                1.0 if label == "Before" else (
-                    2.6 + (-0.28 if label == "OOF" else 0.28)
-                    if paired else 2.6
-                )
-                for label in labels
-            ]
+            positions = [1.0 if label == "Before" else 2.6 for label in labels]
             x_limits = (min(positions) - 0.5, max(positions) + 0.5)
             # Match the fraction of the plotting area occupied by an RSD
             # box, including when that panel has both intra/inter stages.
             box_width = (
-                0.38 if box_width_fraction is None
+                0.38
+                if box_width_fraction is None
                 else box_width_fraction * (x_limits[1] - x_limits[0])
             )
             box = ax.boxplot(
@@ -616,9 +989,7 @@ class CorrectionDiagnosticsMixin:
                 patch_artist=True,
                 showfliers=False,
             )
-            for patch, color, style in zip(
-                box["boxes"], colors, styles
-            ):
+            for patch, color, style in zip(box["boxes"], colors, styles):
                 patch.set_facecolor(color)
                 patch.set_edgecolor("k")
                 patch.set_linestyle(style)
@@ -629,7 +1000,9 @@ class CorrectionDiagnosticsMixin:
                 # heavier than box/whisker outlines while the axes remain at
                 # the shared publication linewidth.
                 median.set_linewidth(
-                    0.7 if box_width_fraction is None else pu.DEFAULT_AXIS_LINEWIDTH
+                    0.7
+                    if box_width_fraction is None
+                    else pu.DEFAULT_AXIS_LINEWIDTH
                 )
             for artist in [*box["whiskers"], *box["caps"]]:
                 artist.set_color("k")
@@ -648,9 +1021,7 @@ class CorrectionDiagnosticsMixin:
                         linestyle=style,
                         label=label,
                     )
-                    for label, color, style in zip(
-                        labels, colors, styles
-                    )
+                    for label, color, style in zip(labels, colors, styles)
                 ]
                 ax.legend(handles=handles)
                 legend_artist = self._format_single_legend(
@@ -661,8 +1032,8 @@ class CorrectionDiagnosticsMixin:
                 )
         self._apply_standard_format(
             ax,
-            title="Canonical D-ratio Distribution",
-            ylabel="Canonical D-ratio (%)",
+            title="D-ratio\n(bounded distribution)",
+            ylabel="Bounded D-ratio (%)",
             append_stage=False,
         )
         # Match the article boxplot panels: axis ticks/spines and all boxplot

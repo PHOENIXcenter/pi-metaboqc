@@ -312,9 +312,7 @@ class AssessmentHeatmapMixin:
         y_tick_labels = pu.wrap_tick_labels(
             raw_y_labels,
             figure=ax_heatmap.figure,
-            max_width_pixels=max(
-                64.0, min(180.0, cell_height_px * 1.5)
-            ),
+            max_width_pixels=max(64.0, min(180.0, cell_height_px * 1.5)),
             fontsize=y_tick_size,
         )
         if n_samples <= 12 and any("\n" in label for label in x_tick_labels):
@@ -772,12 +770,16 @@ class AssessmentHeatmapMixin:
         controlled centrally in :mod:`pimqc.plotting.plot_utils` so the
         relative size remains stable when the report is scaled.
         """
-        fig = plt.figure(
-            figsize=(
-                pu.CORRELATION_COLORBAR_LEGEND_WIDTH_IN,
-                pu.CORRELATION_COLORBAR_LEGEND_HEIGHT_IN,
+        fig = (
+            plt.figure(
+                figsize=(
+                    pu.CORRELATION_COLORBAR_LEGEND_WIDTH_IN,
+                    pu.CORRELATION_COLORBAR_LEGEND_HEIGHT_IN,
+                )
             )
-        ) if ax is None else ax.figure
+            if ax is None
+            else ax.figure
+        )
         # Keep the color strip narrow; the label and ticks expand the tight
         # export boundary only as much as their text actually requires.
         if ax is None:

@@ -1,43 +1,50 @@
-﻿# pi-metaboqc Pipeline Global Configuration File
-# Format: TOML
-# Description: Fully documented configuration for metabolomics data quality control.
+# Basic workflow and study settings. Edit this file to choose methods,
+# AUTO score weights, sensitivity analyses, and dataset-specific thresholds.
+# Candidate-specific fitting parameters are in the companion advanced TOML.
 
+advanced_config = "pipeline_parameters.advanced.toml"
 
-# ------------------------------------------------------------------------------
-# Core Dataset Construction
-# ------------------------------------------------------------------------------
 [Dataset]
-# [String] Mass spectrometry polarity mode. Used for titles and file naming ("ESI+" or "ESI-").
+
+# --- Dataset / Metadata and acquisition ---
+
+# [String] Mass-spectrometry polarity used in titles and filenames, such as
+# ESI+ or ESI-.
 mode = "ESI+"
 
-# [String] Column name in your metadata mapping to unique sample identifiers.
+# [String] Metadata column containing unique sample identifiers.
 sample_name = "Sample Name"
 
-# [String] Column name mapping to the type of the sample (e.g., QC, Blank, Sample).
+# [String] Metadata column containing analytical sample roles.
 sample_type = "Sample Type"
 
-# [String] Column name mapping to the biological or clinical grouping.
+# [String] Metadata column containing biological or clinical groups.
 bio_group = "Bio Group"
 
-# [Array] Explicit sequence for rendering biological groups in plots.
-# Use an empty list [] for automatic alphabetical sorting. Example: ["Control", "Disease"]
-# Leave as an empty list [] to apply default ASCII sorting to groups.
+# [Array of String] Biological group order in plots. An empty array applies
+# alphabetical ordering.
 group_order = []
 
-# [String] Column name mapping to the analytical batch number/ID.
+# [String] Metadata column containing analytical batch identifiers.
 batch = "Batch"
 
-# [String] Column name mapping to the machine injection sequence/order.
+# [String] Metadata column containing injection positions.
 inject_order = "Inject Order"
 
-# [String] Statistical method for determining outliers in Boxplots. Options: "IQR" or "sigma".
+# [String] Boxplot outlier rule, using IQR or sigma.
 boundary = "IQR"
 
-# [Integer] Base seed for deterministic random components and simulations.
-# Shared with the supplementary three-batch case study.
+# [Integer] Shared random seed, inherited by stage-specific random processes.
 global_seed = 123
 
-# [Array] Target feature IDs acting as internal standards for drift tracking and outlier detection.
+# [String] Injection-order repair strategy. Auto shifts overlapping batch ranges.
+# Resolve missing or repeated positions within a batch before loading.
+resort_inject_order = "Auto"
+
+# --- Dataset / Reference features ---
+
+# [Array of String] Internal-standard feature identifiers for drift tracking
+# and outlier assessment.
 internal_standard = [
     "Phenylalanine-d5",
     "Choline-d4",
@@ -57,256 +64,359 @@ internal_standard = [
     "IS_LPC 19:0+AcO",
     "IS_SM 30:1;2+AcO",
     "IS_FFA C16:0-d3",
-    "IS_FFA C18:0-d3"
+    "IS_FFA C18:0-d3",
 ]
 
-# [Array] Optional list of features manually designated as Outlier Reference Features (ORFs). 
-# These features are biologically or analytically expected to exhibit stable abundances across all sample classes. 
-# A significant deviation of these ORFs beyond control chart boundaries serves as a primary diagnostic indicator for potential sample-level outliers.
-# Leave empty [] if not applicable.
-outlier_ref_feat = [
-    "Creatinine"
-] 
+# [Array of String] Outlier reference features expected to have stable
+# abundance across sample classes. An empty array disables this
+# feature-reference check.
+outlier_ref_feat = ["Creatinine"]
 
-# [String] Strategy to handle duplicated or missing injection orders. Options: "Auto" or "none".
-resort_inject_order = "Auto"
+# --- Dataset / Sample-role mapping ---
+# [Table of String] Map metadata role labels to canonical pipeline sample
+# roles.
 
-# [Table] Dictionary mapping your raw metadata string values to the pipeline's internal standards.
-# The keys ("Actual sample", etc.) are your data's strings; the values ("Sample", etc.) must remain fixed.
 [Dataset.sample_dict]
+
+# [String] Canonical role for biological samples.
 "Actual sample" = "Sample"
+
+# [String] Canonical role for analytical blanks.
 "Blank sample" = "Blank"
+
+# [String] Canonical role for pooled quality-control samples.
 "QC sample" = "QC"
 
-# ------------------------------------------------------------------------------
-# Quality Assessment (PCA & Correlations)
-# ------------------------------------------------------------------------------
 [QualityAssessor]
-# [String] Method for calculating sample-to-sample correlations. Options: "spearman", "pearson".
+
+# --- QualityAssessor / Figure export ---
+
+# [Boolean] Save standalone QA panels and their legends for figure assembly.
+# The stage dashboard and available reference charts are always exported.
+export_individual_panels = false
+
+# --- QualityAssessor / PCA and correlation ---
+
+# [String] Sample correlation method, using Spearman or Pearson.
 corr_method = "Spearman"
 
-# [String] Scaling method before PCA. Options: "Auto-scaling", "Pareto-scaling", "None".
+# [String] PCA scaling, using Auto-scaling, Pareto-scaling or None.
 scaling_method = "Auto-scaling"
 
-# [Float or Integer] Threshold for flagging a sample as an "IS Outlier" or "ORF Outlier".
-# - If Float (0.0 to 1.0): Treated as a RATIO. (e.g., 0.75 means >= 75% of IS/ORF must fail).
-# - If Integer (>= 1): Treated as an ABSOLUTE COUNT. (e.g., 2 means >= 2 IS/ORF must fail).
-# Default is 0.75 (IS) / 0.5 (ORF).
+# --- QualityAssessor / Reference-feature outliers ---
+
+# [Float or Integer] Internal-standard outlier threshold. A float in (0, 1]
+# specifies the failing fraction. An integer specifies the failing count.
 is_outlier_threshold = 0.5
+
+# [Float or Integer] Outlier-reference-feature threshold, using the same
+# fraction/count convention.
 orf_outlier_threshold = 0.5
-# ------------------------------------------------------------------------------
-# Filtering Thresholds (Missing Values & RSD)
-# ------------------------------------------------------------------------------
+
+# Feature filtering and analytical-quality thresholds.
+
 [FeatureFilter]
 
-# 1. Sample-Level Filtering (Filtering bad injections/patients - Columns)
-# [Float] Maximum allowed missing value ratio for a single SAMPLE. 
-# (Note: Used by the sample_filtering module, NOT the feature filtering module).
+# --- FeatureFilter / Sample missingness ---
+
+# [Float] Maximum missing-value fraction in a sample.
 sample_mv_tol = 0.5
 
-# 2. Feature-Level Filtering (Missing value-based)
-# [Float] Maximum allowed missing value ratio across ALL samples combined.
+# --- FeatureFilter / Feature missingness ---
+
+# [String] Exclude features undetected in all retained QC and study samples
+# of any evaluable batch. Use "flag" to retain prior missingness rules.
+batch_absence_policy = "exclude"
+
+# [Float] Maximum feature missing-value fraction across all samples.
 mv_global_tol = 0.7
 
-# [Float] Maximum allowed missing value ratio strictly within QC samples.
+# [Float] Maximum feature missing-value fraction within QC samples.
 mv_qc_tol = 0.3
 
-# [Float] Maximum allowed missing value ratio within at least ONE biological group.
+# [Float] Maximum feature missing-value fraction in at least one biological
+# group.
 mv_group_tol = 0.5
 
-# 3. S-route Rescue Thresholds (Operational Special Handling)
-# The legacy mnar_* names are retained for configuration compatibility.
-# These rules assign processing routes; they do not infer MAR/MNAR mechanisms.
-# [Float] Group missingness threshold used with the group-retention criterion.
+# --- FeatureFilter / S-route rescue and distribution diagnostics ---
+
+# [Boolean] Report paired actual-sample distribution tests, adjusted across
+# eligible features.
+joint_test_routing = true
+
+# [Boolean] Calculate feature-level missingness distribution diagnostics.
+missingness_diagnostics = true
+
+# --- FeatureFilter / Feature quality ---
+
+# [Float] Maximum mean Blank/QC intensity ratio.
+blank_qc_ratio_tol = 0.2
+
+# [Float] Maximum relative standard deviation within QC samples.
+qc_rsd_tol = 0.3
+
+# [String] Apply the QC-RSD threshold to rescued peaks with measurable
+# precision. The evaluate policy uses the ordinary threshold.
+rescued_qc_rsd_policy = "evaluate"
+
+# --- FeatureFilter / S-route rescue and distribution diagnostics ---
+
+# [Float] Group missingness threshold for S-route rescue. Historical mnar_*
+# names configure operational processing routes.
 mnar_group_mv_tol = 0.8
 
-# [Float] QC missingness threshold used with the low-QC-intensity criterion.
+# [Float] QC missingness threshold used with the low-intensity rescue rule.
 mnar_qc_mv_tol = 0.2
 
 # [Float] Lower QC-intensity percentile used by the S-route rescue rule.
 mnar_intensity_pct = 0.1
 
-# 4.  Feature-Level Filtering (Quality-based)
-# [Float] Maximum allowed mean intensity ratio of Blank samples vs QC samples.
-blank_qc_ratio_tol = 0.2
+# [String] Distribution diagnostic profile for missingness assessment.
+missingness_diagnostic_profile = "metabimpute_legacy"
 
-# [Float] Maximum allowed Relative Standard Deviation (RSD) in QC samples.
-qc_rsd_tol = 0.3
-
-# ------------------------------------------------------------------------------
-# Signal Drift Correction
-# ------------------------------------------------------------------------------
 [SignalCorrector]
-# R methods: robust QC-RLSC, Metanorm-rLOESS, WaveICA 2.0, RUV-III, SERRF.
-# WaveICA/RUV/SERRF require complete non-Blank intensities.
-# RUV requires explicit ruv_control_features; SERRF needs serrf_r_source.
-# AUTO replaces robust QC-RLSC/SERRF/RUV/WaveICA with R.
-# Failed R candidates stay failed, without same-method Python fallback.
+
+# --- SignalCorrector / Implementation and AUTO candidates ---
+
+# [String] Preferred backend for dual-provider methods, python or r.
+# Single-provider methods use their available implementation. Internal
+# transformations return to raw intensity before Full/OOF QC-RSD and D-ratio
+# evaluation.
 implementation = "python"
-# [String] Primary algorithm for intra/inter-batch signal drift correction.
-# Options: "QC-SVR", "QC-RFSC", "QC-RLSC", "SERRF", "RUV-III", "WaveICA 2.0", "Auto".
-# "RUV", "WaveICA2", "WaveICA2.0", and "WaveICA-2.0" are accepted aliases.
-# Note: AUTO evaluates SERRF, RUV-III, WaveICA 2.0,
-# QC-RLSC, robust QC-RLSC, and QC-SVR.
-# WaveICA 2.0 is a full-data global correction method, so its Auto score uses
-# full-data QC RSD rather than out-of-fold QC RSD.
+
+# [String] Correction method, or Auto for input-eligible candidates below.
 base_est = "Auto"
 
-# [Float] Fixed LOESS span for nonrobust QC-RLSC only.
-loess_span = 0.5
+# [String] Injection coordinate policy shared by Python/R adapters. Serialized
+# order uses stable acquisition mappings.
+inject_order_mode = "serialized"
 
-# [Integer] Local polynomial degree for QC-RLSC. Use 1 for linear LOESS (default)
-# or 2 for quadratic LOESS. This affects nonrobust QC-RLSC only.
-loess_degree = 1
+# --- SignalCorrector / QC eligibility and validation ---
 
-# [String] QC-RLSC span selection: "fixed" uses loess_span; "gcv" selects from
-# rlsc_span_grid using QC-only OOF error (legacy name, not true GCV).
-# These settings affect nonrobust QC-RLSC only.
-rlsc_span_selection = "fixed"
+# [Integer] QC minimum for OOF evaluation. Common insufficient support uses
+# Full-model evaluation with a warning.
+min_qc_for_oof = 5
 
-# [Array] Constrained candidate spans used only when rlsc_span_selection = "gcv".
-rlsc_span_grid = [0.3, 0.5, 0.7]
-
-# [Integer] Minimum valid QC count per feature and batch for span selection.
-# Features below this threshold fall back to the fixed loess_span.
-rlsc_min_qc = 7
-
-# [Boolean] Use QC-only MetaNorm rLOESS when QC-RLSC is selected.
-rlsc_robust = true
-
-# MetaNorm rLOESS: log2, batchwise quadratic symmetric LOESS, nonblank center.
-# Continuous fANCOVA GCV searches [0.05, 0.95]; fixed uses rloess_span.
-# Unestimable fits and predictions outside QC support remain missing.
-rloess_span_selection = "gcv"
-rloess_span = 0.75
-# Total fits including the initial fit (R loess.control iterations convention).
-rloess_iterations = 4
-
-# [Integer] Number of decision trees, used strictly if base_est is "QC-RFSC".
-# High density required to smooth 1D temporal signals.
-rf_n_tree = 200
-
-# [Integer] Number of decision trees, used strictly if base_est is "SERRF".
-# Lower density recommended due to high-dimensional correlation feature space.
-serrf_n_tree = 100
-
-# [Integer] Number of top highly correlated metabolites to borrow for prediction network in "SERRF".
-# Set to 0 to degrade to pure temporal/batch regression. Recommended range: 5 to 50.
-serrf_corr_features = 5
-# R-only source, obtained separately (uncomment only with implementation="r"):
-# serrf_r_source = "C:/R-sources/Shiny-SERRF/app.R"
-
-# [String] Joblib backend for feature-wise SERRF correction.
-# Options: "loky" (recommended default) or "threading".
-serrf_backend = "loky"
-
-# [String or Integer] Joblib task batch size for SERRF feature workers.
-# Use "auto" unless manually profiling large datasets.
-serrf_batch_size = "auto"
-
-# [String] Kernel function, used strictly if base_est is "QC-SVR". Options: "rbf", "linear", "poly".
-svr_kernel = "rbf"
-
-# [Float] Regularization parameter (C) for the Support Vector Regression algorithm.
-svr_c = 10
-
-# [Float] Kernel coefficient (gamma) for the Support Vector Regression algorithm.
-svr_gamma = 1.0
-
-# [Integer] Number of latent factors of unwanted variation to estimate and remove.
-ruv_k = 5
-# R-only negative controls and optional technical-repeat metadata column:
-# ruv_control_features = ["IS_1", "IS_2", "IS_3"]
-# ruv_replicate_column = "Technical Replicate"
-
-# [Integer] Number of independent components for WaveICA 2.0.
-waveica_components = 10
-
-# [Float] R2 cutoff for selecting injection-order-associated WaveICA 2.0 components.
-waveica_cutoff = 0.1
-# R-only stICA weighting; native Python does not use this option.
-waveica_alpha = 0.0
-
-# [Optional Integer] Number of periodic Haar MODWT levels for WaveICA 2.0.
-# Leave unset to use floor(log2(number of samples)).
-# waveica_levels = 3
-
-# [Integer] Number of spline knots for WaveICA 2.0 injection-order association.
-waveica_spline_knots = 5
-
-# [Integer] Maximum Jacobi joint-diagonalization sweeps for WaveICA 2.0 stICA.
-waveica_max_iter = 1000
-
-# [String] Joblib backend for feature-wise QC-RFSC/QC-SVR regression.
-# Options: "loky" (recommended default) or "threading".
-regression_backend = "loky"
-
-# [String or Integer] Joblib task batch size for feature-wise regression workers.
-# Use "auto" unless manually profiling large datasets.
-regression_batch_size = "auto"
-
-# [Integer] Cross-Validation folds for Out-Of-Fold (OOF) prediction to prevent overfitting.
+# [Integer] Number of shared QC validation folds.
 cv_folds = 3
 
-# [Integer] Number of worker processes for correction; -1 uses all available CPUs.
+# [String] QC fold-assignment strategy.
+qc_validation_strategy = "random"
+
+# [Boolean] Reserve the first and last QC in each batch as training anchors.
+qc_reserve_boundary_anchors = false
+
+# [Integer] Shared Full-training QC minimum. Python AUTO detects a cohort
+# minimum of exactly three QCs and relaxes eligible estimators. Explicit
+# values take precedence. Fixed methods and R retain their defaults.
+# min_qc_for_correction = 4
+
+# --- SignalCorrector / Parallelism ---
+
+# [Integer] CPU budget. -1 uses all available CPUs within each method's
+# supported parallel strategy.
 n_jobs = -1
 
-# ------------------------------------------------------------------------------
-# Missing Value Imputation
-# ------------------------------------------------------------------------------
+# ==============================================================================
+# SignalCorrector AUTO candidates
+# ==============================================================================
+
+# [Array of String] Ordered correction AUTO candidate pool. Input QC support
+# and method-specific requirements determine which listed candidates can run.
+auto_methods = [
+    "SERRF",
+    "RUV-III",
+    "WaveICA 2.0",
+    "QC-RLSC",
+    "MetaNorm-rLOESS",
+    "MetaNorm-rGAM",
+    "MetaNorm-tGAM",
+    "Cubic spline correction",
+    "QC-SVR",
+    "TIGER",
+    "QC-RFSC",
+    "QC-RSC",
+]
+
+# --- SignalCorrector / AUTO score weights ---
+# [Table of Float] Complete-profile ratios. QC performance combines Full-fit
+# QC-RSD and D-ratio improvement. Other terms score held-out QC gain,
+# Full/OOF consistency, and study-sample structure preservation.
+
+[SignalCorrector.score_weights_complete]
+
+# [Float] Relative weight of Full-model QC-RSD and D-ratio performance.
+qc_performance = 4
+
+# [Float] Relative weight of raw-to-held-out QC-RSD improvement.
+heldout_qc_gain = 2
+
+# [Float] Relative weight of Full/OOF metric consistency.
+oof_consistency = 2
+
+# [Float] Relative weight of biological sample-structure preservation.
+sample_structure = 2
+
+# --- SignalCorrector / AUTO score weights ---
+# [Table of Float] Full-only ratios used when common support prevents OOF
+# evaluation.
+
+[SignalCorrector.score_weights_full_fallback]
+
+# [Float] Relative weight of Full-model QC performance.
+qc_performance = 4
+
+# [Float] Relative weight of biological sample-structure preservation.
+sample_structure = 2
+
 [MissingValueImputer]
-# R-route = reconstruction; S-route = special handling, not MAR/MNAR causes.
-# Route names do not specify the programming-language backend.
-# Use "r" with r_route_method="BPCA" or "Auto", and s_route_method="QRILC".
-# AUTO uses R BPCA/QRILC; other candidates keep their Python kernels.
-# Preferred input aliases below normalize to mar_method/mnar_method in
-# loaded dictionaries and serialized configuration for older consumers.
+
+# --- MissingValueImputer / Cell policy and implementation ---
+
+# [String] Role_aware checks original gaps by batch and analytical role.
+# Reconstruction pools corrected QCs and study samples separately across
+# batches. Joint_tests uses paired study-sample distribution tests.
+imputation_policy = "role_aware"
+
+# [String] Complete applies the documented fallback to unresolved targets.
+completion_policy = "complete"
+
+# [Array of Table] Independent left-censoring evidence for original gaps. Each
+# entry supplies feature, role (QC/Subject), batch and source. An optional
+# positive upper_bound uses raw intensity units.
+censoring_evidence = []
+
+# [String] Preferred backend for dual-provider BPCA, QRILC and RF.
+# Single-provider methods use Python.
 implementation = "python"
-# [String] S-route method. Options: "Row-wise", "Column-wise", "Global", "QRILC".
-s_route_method = "QRILC"
 
-# [Float] Minimum fraction for S-route constant imputation; legacy key retained.
-mnar_fraction = 0.5
+# --- MissingValueImputer / AUTO benchmark pool ---
 
-# [String] R-route method. Options: "Auto", "MinProb", "KNN", "LLS", "BPCA", "Median".
+# [String] Reconstruction method or Auto.
 r_route_method = "Auto"
 
-# [Integer] Number of neighboring samples to evaluate. Active if r_route_method is "KNN".
-knn_neighbors = 5
+# --- MissingValueImputer / S-route and left-censored cells ---
 
-# [Integer] Number of neighboring samples to evaluate. Active if r_route_method is "LLS".
-lls_neighbors = 15  
+# [String] Left-censored method, or legacy S-route method.
+s_route_method = "QRILC"
 
-# [Integer] Number of principal components for BPCA, fixed or evaluated by Auto.
-bpca_components = 2
+# --- MissingValueImputer / Masked reconstruction and sensitivity ---
 
-# [Integer] Maximum BPCA EM/Bayesian update steps.
-bpca_max_iter = 100
+# [String] Artificial holdout strategy. Random samples observed cells by batch
+# and role. Gmm_low_abundance assesses low-intensity recovery.
+mask_strategy = "random"
 
-# [Float] BPCA convergence threshold based on residual precision change.
-bpca_tol = 0.0001
-
-# [Float] Fraction of observed entries hidden for masked-reconstruction evaluation.
-# The low-intensity-weighted GMM mask is a stress test, not a mechanism label.
+# [Float] Fraction of observed entries hidden by one shared candidate mask.
 sim_mask_ratio = 0.05
 
-# ------------------------------------------------------------------------------
-# Normalization
-# ------------------------------------------------------------------------------
+# [Boolean] Enable repeated masked-reconstruction sensitivity analysis.
+mask_sensitivity = true
+
+# --- MissingValueImputer / AUTO benchmark pool ---
+
+# [Array of String] Ordered reconstruction candidates for masked-cell AUTO
+# scoring. All candidates compete on the same masked observations.
+auto_methods = ["KNN", "Median", "LLS", "BPCA", "MinProb", "QRILC"]
+
+# --- MissingValueImputer / Masked reconstruction and sensitivity ---
+
+# [Array of Float] Observed-cell holdout fractions for sensitivity analysis.
+mask_sensitivity_ratios = [0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7]
+
+# [Array of String] Observed-cell scopes for sensitivity analysis.
+mask_sensitivity_scopes = ["all_observed"]
+
+# [Array of Integer] Independent deterministic sensitivity mask seeds.
+mask_sensitivity_seeds = [37, 123, 211, 307, 401]
+
+# [Integer] Holdout seed, inherited from Dataset when omitted.
+# mask_seed = 123
+# [Array of String] Sensitivity mask strategies. Omission reuses
+# mask_strategy.
+# mask_sensitivity_strategies = [
+#     "random",
+#     "support_aware_random",
+#     "gmm_low_abundance",
+# ]
+# --- MissingValueImputer / AUTO score weights ---
+# [Table of Float] Named AUTO component ratios normalized to unit total.
+
+[MissingValueImputer.score_weights]
+
+# [Float] Relative weight of masked-cell reconstruction accuracy.
+reconstruction = 4
+
+# [Float] Relative weight of distribution preservation.
+distribution = 4
+
+# [Float] Relative weight of biological sample-structure preservation.
+sample_structure = 2
+
 [DataNormalizer]
-# Use "r" with norm_method="VSN" or "Auto"; only VSN switches to R.
+
+# --- DataNormalizer / Implementation and AUTO candidates ---
+
+# [String] Preferred VSN backend, python or r. Single-provider methods use
+# Python under either preference.
 implementation = "python"
 
-# [String] Normalization strategy.
-# Options: "Auto", "ROBUST_LOG_ONLY", "PQN", "MDFC", "TIC", "Median", "VSN", "Quantile".
-# Auto evaluates fixed log-like method strategies with a QC-centered lightweight score:
-# + ROBUST_LOG_ONLY: robust Log2 without sample-wise normalization.
-# + TIC/Median/PQN/MDFC: normalization followed by robust Log2.
-# + Quantile: robust Log2 followed by quantile alignment.
-# + VSN: intrinsic generalized-log transform without external robust Log2.
-# Auto also includes Sample-structure guardrails to penalize over-normalization
-# without using biological group labels or differential-abundance outcomes.
+# [String] Fixed strategy or Auto. TIC, Median, PQN and MDFC apply robust Log2
+# after scaling. Quantile aligns robust-logged intensities. ROBUST_LOG_ONLY
+# applies robust Log2. VSN supplies its generalized log.
 norm_method = "Auto"
 
-# [Integer] Number of worker processes for parallel normalization; -1 uses all available CPUs.
+# [Integer] Normalization worker budget. -1 uses all available CPUs.
 n_jobs = -1
+
+# --- DataNormalizer / AUTO candidate pool ---
+
+# [Array of String] Ordered normalization AUTO pool. ROBUST_LOG_ONLY supplies
+# the scoring reference even when excluded from selection.
+auto_methods = [
+    "ROBUST_LOG_ONLY",
+    "TIC",
+    "Median",
+    "PQN",
+    "MDFC",
+    "Quantile",
+    "VSN",
+]
+
+# [String] Optional QC material column. The scorer uses same-material reference
+# injections. Omission inherits the imputation QC pool or uses one shared pool.
+# qc_pool_column = "QC Pool"
+# --- DataNormalizer / AUTO score weights ---
+# [Table of Float] QC RLE alignment, variance stabilization, QC structure and
+# sample-structure ratios, evaluated on a shared log-like view.
+
+[DataNormalizer.score_weights]
+
+# [Float] Relative weight of change in QC relative-log-expression alignment.
+rle_alignment_change_score = 3
+
+# [Float] QC repeatability. Dispersion and intensity dependence use a 3:1 ratio.
+variance_stabilization_score = 3
+
+# [Float] Relative weight of change in QC sample structure.
+qc_structure_change_score = 2
+
+# [Float] Relative weight of biological sample-structure preservation.
+sample_structure_score = 2
+
+[WeightSensitivity]
+
+# --- WeightSensitivity / Frozen AUTO scores ---
+
+# [Boolean] Reweight saved AUTO scores. Enabled stage directories receive
+# Weight_Sensitivity results. In-memory runs expose them in PipelineResult.
+enabled = true
+
+# [Array of String] AUTO stages included in frozen-score sensitivity analysis.
+stages = ["correction", "imputation", "normalization"]
+
+# --- WeightSensitivity / Frozen AUTO scores ---
+
+# [Float] Simplex and one-weight path increment. Fixed-weight slices apply
+# this fraction to remaining weight mass. The configured profile is reported
+# separately as the baseline and may not coincide with a grid point.
+step = 0.02

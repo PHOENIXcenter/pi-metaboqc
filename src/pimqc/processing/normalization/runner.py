@@ -18,7 +18,11 @@ from ...plotting.payloads import (
 from ...core import MetaboDataset
 from ...statistics import metrics as su
 from ...statistics.normalization import calculate_rle_diagnostics
-from ...statistics.sample_structure import calc_sample_structure_diagnostics
+from ...statistics.sample_structure import (
+    SCALE_LOG_RATIO_TOLERANCE,
+    SCALE_RELATIVE_DELTA_TOLERANCE,
+    calc_sample_structure_diagnostics,
+)
 from ..audit import NormalizationAuditPayload
 from ..stage import StageResult, StageRunner
 from ...plotting.normalization import NormalizationPlotter
@@ -58,40 +62,6 @@ class NormalizationStageRunner(StageRunner["DataNormalizer", MetaboDataset]):
                 },
             },
         )
-        seed = int(
-            self.processor.config.get("global_seed", DEFAULT_RANDOM_SEED)
-        )
-        raw = self.processor.dataset.annotated_frame()
-        transformed = normalized.annotated_frame()
-        qc_diagnostics = {}
-        for label, frame in (("Before Norm", raw), ("After Norm", transformed)):
-            log_data = su._extract_log2_target(frame)
-            if log_data is None or log_data.empty:
-                continue
-            qc_cols = su._role_columns(frame, "QC sample", "QC").intersection(
-                log_data.columns
-            )
-            variance = self.processor._calc_qc_variance_stabilization_values(
-                log_data, qc_cols=qc_cols
-            )
-            qc_diagnostics[label] = {
-                "variance": variance,
-                "structure": self.processor._calc_qc_structure_values(
-                    log_data, qc_cols=qc_cols, max_features=5000, seed=seed
-                ),
-            }
-        rle = calculate_rle_diagnostics(
-            [("Before Norm", raw), ("After Norm", transformed)]
-        )
-        for label, diagnostic in qc_diagnostics.items():
-            diagnostic.update(rle.get(label, {}))
-        sample_structure = calc_sample_structure_diagnostics(
-            raw,
-            transformed,
-            seed=seed,
-            scale_log_ratio_tol=self.processor._SAMPLE_SCALE_LOG_RATIO_TOL,
-            scale_rel_delta_tol=self.processor._SAMPLE_SCALE_REL_DELTA_TOL,
-        )
         # Keep the AUTO passport beside the matrix rather than coupling it to
         # the dashboard implementation.
         return StageResult(
@@ -99,28 +69,74 @@ class NormalizationStageRunner(StageRunner["DataNormalizer", MetaboDataset]):
             audit=NormalizationAuditPayload(
                 metric_values=self.processor.normalization_metrics,
                 output_suffix=self._output_suffix(normalized_frame),
-                plot_payload=NormalizationPlotPayload(
-                    raw_data=snapshot_dataset(self.processor.dataset),
-                    normalized_data=snapshot_dataset(normalized),
-                    sample_structure=sample_structure,
-                    qc_diagnostics=qc_diagnostics,
-                    selection=selection,
-                    score_component_weights=dict(
-                        self.processor._AUTO_SCORE_COMPONENT_WEIGHTS
-                    ),
-                    sample_scale_log_ratio_tolerance=(
-                        self.processor._SAMPLE_SCALE_LOG_RATIO_TOL
-                    ),
-                    sample_scale_relative_delta_tolerance=(
-                        self.processor._SAMPLE_SCALE_REL_DELTA_TOL
-                    ),
-                    global_seed=int(
-                        self.processor.config.get(
-                            "global_seed", DEFAULT_RANDOM_SEED
-                        )
-                    ),
-                ),
+                plot_payload=self.plot_payload(normalized, selection),
             ),
+        )
+
+    def plot_payload(
+        self, normalized: MetaboDataset, selection: dict
+    ) -> NormalizationPlotPayload:
+        """Compute display diagnostics from delivered matrices and saved
+        selection scores.
+        """
+        weight_payload = selection.get("score_weight_provenance", {})
+        score_weights = weight_payload.get(
+            "normalized", self.processor._AUTO_SCORE_COMPONENT_WEIGHTS
+        )
+        seed = int(
+            self.processor.config.get("global_seed", DEFAULT_RANDOM_SEED)
+        )
+        raw = self.processor.dataset.annotated_frame()
+        transformed = normalized.annotated_frame()
+        qc_diagnostics = {}
+        raw_log = su._extract_log2_target(raw)
+        qc_residuals = {}
+        stages = [("Before Norm", raw), ("After Norm", transformed)]
+        for label, frame in stages:
+            log_data = (
+                raw_log if frame is raw else su._extract_log2_target(frame)
+            )
+            if log_data is None or log_data.empty:
+                continue
+            qc_cols = su._role_columns(frame, "QC sample", "QC").intersection(
+                log_data.columns
+            )
+            pools = self.processor._qc_pools(qc_cols)
+            qc_residuals[label] = self.processor._heldout_qc_residuals(
+                log_data, pools
+            )
+            variance = self.processor._calc_qc_variance_stabilization_values(
+                log_data, qc_cols=qc_cols, pools=pools
+            )
+            qc_diagnostics[label] = {
+                "variance": variance,
+                "structure": self.processor._calc_qc_structure_values(
+                    log_data,
+                    qc_cols=qc_cols,
+                    max_features=5000,
+                    seed=seed,
+                    reference_frame=raw_log,
+                    pools=pools,
+                ),
+            }
+        rle = calculate_rle_diagnostics(stages, qc_residuals=qc_residuals)
+        for label, diagnostic in qc_diagnostics.items():
+            diagnostic.update(rle.get(label, {}))
+        sample_structure = calc_sample_structure_diagnostics(
+            raw,
+            transformed,
+            seed=seed,
+        )
+        return NormalizationPlotPayload(
+            raw_data=snapshot_dataset(self.processor.dataset),
+            normalized_data=snapshot_dataset(normalized),
+            sample_structure=sample_structure,
+            qc_diagnostics=qc_diagnostics,
+            selection=selection,
+            score_component_weights=dict(score_weights),
+            sample_scale_log_ratio_tolerance=SCALE_LOG_RATIO_TOLERANCE,
+            sample_scale_relative_delta_tolerance=SCALE_RELATIVE_DELTA_TOLERANCE,
+            global_seed=seed,
         )
 
     @staticmethod
@@ -145,16 +161,42 @@ class NormalizationStageRunner(StageRunner["DataNormalizer", MetaboDataset]):
             na_rep="NA",
             encoding="utf-8-sig",
         )
+        from ...reporting.tables import export_auto_candidate_table
+
+        export_auto_candidate_table(
+            result, self.output_dir / "Normalization_Auto_Summary.csv"
+        )
+        diagnostics_path = (
+            self.output_dir / "Normalization_Candidate_Diagnostics.csv"
+        )
         if audit.candidate_results:
-            # Candidate tables are exported only for AUTO runs.
-            summary_path = self.output_dir / "Normalization_Auto_Summary.csv"
-            pd.DataFrame(audit.candidate_results).to_csv(
-                summary_path,
-                index=False,
-                na_rep="NA",
-                encoding="utf-8-sig",
+            measurements = pd.DataFrame(audit.candidate_results).set_index(
+                "method"
             )
-            logger.info(f"Auto normalization summary saved as: {summary_path}")
+            columns = [
+                key
+                for key in measurements
+                if key.endswith(("_before", "_after"))
+                or key
+                in (
+                    "sample_structure_penalty",
+                    "rle_reference_qc_count",
+                    "rle_reference_folds",
+                    "qc_reference_pool_count",
+                    "sample_structure_trustworthiness",
+                    "sample_structure_rank_preservation",
+                    "sample_structure_scale_preservation",
+                )
+            ]
+            measurements = measurements[columns].dropna(
+                axis="columns", how="all"
+            )
+            if not measurements.empty:
+                measurements.to_csv(
+                    diagnostics_path, na_rep="NA", encoding="utf-8-sig"
+                )
+                return
+        diagnostics_path.unlink(missing_ok=True)
 
     def render(self, result: StageResult[MetaboDataset]) -> None:
         """Render the normalization dashboard from the completed result."""

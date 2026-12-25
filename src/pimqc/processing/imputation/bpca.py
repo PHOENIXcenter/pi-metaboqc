@@ -118,11 +118,12 @@ class BayesianPCAImputer:
             dy_full[missing] = wm @ x
             model["yest"][i, :] = dy_full + mean
             t_mat += np.outer(dy_full, x)
-            t_mat[missing, :] += wm @ rx_obs_inv
+            missing_covariance = wm @ rx_obs_inv
+            t_mat[missing, :] += missing_covariance
             tr_s += float(
                 dy_full @ dy_full
                 + missing.sum() / tau
-                + np.trace(wm @ rx_obs_inv @ wm.T)
+                + np.einsum("ij,ij->", missing_covariance, wm)
             )
             scores[i, :] = x
 
@@ -142,7 +143,8 @@ class BayesianPCAImputer:
             + (
                 float(np.dot(mean, mean)) * model["gmu0"]
                 + 2 * model["gtau0"] / model["btau0"]
-            ) / rows
+            )
+            / rows
         )
         tau_new = float(tau_num / max(float(tau_den), 1e-12))
         tau_new = float(np.clip(tau_new, 1e-10, 1e10))
@@ -184,8 +186,10 @@ class BayesianPCAImputer:
         total_count = int(counts.sum())
         global_mean = float(np.nansum(y) / total_count) if total_count else 0.0
         center = np.divide(
-            np.nansum(y, axis=0), counts,
-            out=np.full(y.shape[1], global_mean), where=counts > 0,
+            np.nansum(y, axis=0),
+            counts,
+            out=np.full(y.shape[1], global_mean),
+            where=counts > 0,
         )
         result = np.where(missing, center, y)
         active = counts > 0

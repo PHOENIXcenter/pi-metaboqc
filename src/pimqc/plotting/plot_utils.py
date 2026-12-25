@@ -169,6 +169,53 @@ PRIMARY_ACCENT_COLOR = "tab:blue"
 NEUTRAL_COLOR = "tab:gray"
 
 
+def plot_audit_counts(
+    ax, counts: pd.DataFrame, row_heading: str, title: str, note: str
+):
+    """Draw an editable, full-width table of audited counts on a dashboard."""
+    ax.set_axis_off()
+    ax.text(
+        0,
+        0.98,
+        title,
+        transform=ax.transAxes,
+        va="top",
+        fontsize=DEFAULT_TITLE_FONTSIZE,
+        weight="bold",
+    )
+    ax.text(
+        0,
+        0.77,
+        note,
+        transform=ax.transAxes,
+        va="top",
+        fontsize=DEFAULT_AXIS_LABEL_FONTSIZE,
+    )
+    table = ax.table(
+        cellText=[
+            [label, *(f"{value:,}" for value in row)]
+            for label, row in counts.iterrows()
+        ],
+        colLabels=[row_heading, *counts.columns],
+        bbox=(0.0, 0.0, 1.0, 0.60),
+        cellLoc="center",
+    )
+    table.auto_set_font_size(False)
+    table.set_fontsize(DEFAULT_AXIS_LABEL_FONTSIZE)
+    multiline_header = any("\n" in column for column in counts.columns)
+    for (row, col), cell in table.get_celld().items():
+        cell.set_linewidth(0.45)
+        cell.set_edgecolor("0.80")
+        if row == 0:
+            cell.set_facecolor("#e8eff4")
+            cell.get_text().set_weight("bold")
+            if multiline_header:
+                cell.set_height(1.7 * cell.get_height())
+        elif col == 0:
+            cell.get_text().set_weight("bold")
+    return ax
+
+
 def ai_ready_text_bbox(pad: float = 0.25) -> dict[str, object]:
     """Return an opaque white text box suitable for editable SVG/PDF output."""
     return {
@@ -757,15 +804,13 @@ def change_fontsize(
 ) -> None:
     """Change the fontsize of axis ticks, labels, and title."""
     if axis in ("x", "xy"):
+        ax.tick_params(axis="x", labelsize=axis_ticks_fontsize)
         ax.xaxis.label.set_fontsize(axis_label_fontsize)
         ax.xaxis.get_offset_text().set_fontsize(axis_ticks_fontsize)
-        for tick in ax.get_xticklabels():
-            tick.set_fontsize(axis_ticks_fontsize)
     if axis in ("y", "xy"):
+        ax.tick_params(axis="y", labelsize=axis_ticks_fontsize)
         ax.yaxis.label.set_fontsize(axis_label_fontsize)
         ax.yaxis.get_offset_text().set_fontsize(axis_ticks_fontsize)
-        for tick in ax.get_yticklabels():
-            tick.set_fontsize(axis_ticks_fontsize)
     ax.title.set_fontsize(title_fontsize)
 
 
@@ -932,9 +977,13 @@ def wrap_tick_label(
         line = ""
         for segment in segments:
             candidate = f"{line}{segment}"
-            if line and _text_width_pixels(
-                figure, candidate.rstrip(), fontsize, renderer
-            ) > max_width_pixels:
+            if (
+                line
+                and _text_width_pixels(
+                    figure, candidate.rstrip(), fontsize, renderer
+                )
+                > max_width_pixels
+            ):
                 wrapped_lines.append(line.rstrip())
                 line = segment.lstrip()
             else:

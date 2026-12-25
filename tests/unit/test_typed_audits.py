@@ -4,7 +4,7 @@ These tests focus on contract shape rather than scientific calculations. Full
 stage-to-audit routing is exercised by the integration pipeline tests.
 """
 
-from dataclasses import fields
+from dataclasses import fields, replace
 
 import pytest
 
@@ -19,7 +19,10 @@ from pimqc.processing.audit import (
     QualityFilterAuditPayload,
     SampleFilterAuditPayload,
 )
+from pimqc.processing.filtering import SampleMissingValueFilter
 from pimqc.processing.stage import StageResult
+from pimqc.reporting import ReportInput
+from tests.datasets import regression_dataset
 
 
 def _field_names(data_class: type[object]) -> tuple[str, ...]:
@@ -112,6 +115,8 @@ def test_typed_audit_field_surfaces_are_explicit() -> None:
         "has_candidate_cache",
         "skipped",
         "plot_payload",
+        "mask_entries",
+        "route_entries",
     )
     assert _field_names(NormalizationAuditPayload) == (
         "metric_values",
@@ -171,3 +176,22 @@ def test_public_api_exports_primary_audit_types() -> None:
     assert pimqc.AssessQualityAuditPayload is AssessQualityAuditPayload
     assert pimqc.CorrectionAuditPayload is CorrectionAuditPayload
     assert pimqc.ImputationAuditPayload is ImputationAuditPayload
+
+
+def test_pipeline_result_filter_mapping_survives_dataclass_replace():
+    """All public state must be explicit dataclass fields."""
+    from pimqc.pipeline import PipelineResult
+
+    stage = SampleMissingValueFilter(
+        regression_dataset()
+    ).run_filter_samples_by_missingness()
+    result = PipelineResult(
+        {},
+        {},
+        {},
+        {},
+        {},
+        ReportInput({}, {}, {}, {}),
+        filtering_results={"sample": stage},
+    )
+    assert replace(result).filtering_results["sample"] is stage

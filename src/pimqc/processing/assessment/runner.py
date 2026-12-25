@@ -67,5 +67,8 @@ class AssessmentStageRunner(
             result.require_audit(AssessQualityAuditPayload),
             self.output_dir,
             legend_mode=self.legend_mode,
+            include_individual_panels=self.processor.config.get(
+                "export_individual_panels", False
+            ),
             show_plot=True,
         )

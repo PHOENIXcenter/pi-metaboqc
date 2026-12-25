@@ -223,7 +223,11 @@ class ImputationAuditPayload(AuditPayload):
     """Typed R/S-route method selection and reconstruction audit.
 
     ``mar_feature_count`` retains its serialized name for historical readers.
-    New callers can use the equivalent ``r_route_feature_count`` property.
+    With cell-level routing it counts distinct features receiving
+    reconstruction.
+    The routing metrics separately count quality groups, fit inputs, and
+    features
+    with held-out observations.
     """
 
     metric_values: Mapping[str, Any]
@@ -236,6 +240,10 @@ class ImputationAuditPayload(AuditPayload):
     has_candidate_cache: bool
     skipped: bool
     plot_payload: ImputationPlotPayload | None = field(repr=False)
+    mask_entries: pd.DataFrame = field(default_factory=pd.DataFrame, repr=False)
+    route_entries: pd.DataFrame = field(
+        default_factory=pd.DataFrame, repr=False
+    )
 
     audit_type: ClassVar[str] = "imputation"
 

@@ -23,7 +23,7 @@ from .core import (
 
 # Data Ingestion & Pipeline Management
 from .dataset.builder import MetaboDatasetBuilder, build_dataset
-from .pipeline import PipelineResult, run_pipeline
+from .pipeline import PipelineResult, run_pipeline, run_weight_sensitivity
 from .processing.audit import (
     AssessQualityAuditPayload,
     AuditPayload,
@@ -37,7 +37,7 @@ from .processing.audit import (
 
 # Processing Modules (Actors)
 from .processing.assessment import QualityAssessor
-from .processing.correction import SignalCorrector
+from .processing.correction import SignalCorrector, compare_cubic_spline_full
 from .processing.filtering import (
     FeatureFilter,
     FeatureMissingValueFilter,
@@ -74,6 +74,7 @@ __all__ = [
     "StageResult",
     "QualityAssessor",
     "SignalCorrector",
+    "compare_cubic_spline_full",
     "MissingValueImputer",
     "DataNormalizer",
     "FeatureFilter",
@@ -86,6 +87,7 @@ __all__ = [
     "build_dataset",
     "PipelineResult",
     "run_pipeline",
+    "run_weight_sensitivity",
     "DEFAULT_RANDOM_SEED",
     "__version__",
 ]

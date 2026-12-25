@@ -27,6 +27,7 @@ class SampleRoleLabels:
     additional: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        """Reserve the standard roles and freeze additional role mappings."""
         reserved = {"Actual sample", "Blank sample", "QC sample"}
         overlap = reserved.intersection(self.additional)
         if overlap:
@@ -82,6 +83,7 @@ class DatasetSchema:
     sample_metadata_order: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        """Check required names and the declared sample column order."""
         required_names = {
             "feature_id": self.feature_id,
             "sample_id": self.sample_id,
@@ -138,6 +140,7 @@ class ProcessingContext:
     extra_attrs: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        """Store reference IDs as tuples and deep-copy context attributes."""
         object.__setattr__(
             self, "internal_standards", tuple(self.internal_standards)
         )
@@ -248,6 +251,7 @@ class MetaboDataset:
     context: ProcessingContext = field(default_factory=ProcessingContext)
 
     def __post_init__(self) -> None:
+        """Copy the supplied tables and validate their schema and alignment."""
         if not isinstance(self.schema, DatasetSchema):
             raise TypeError("schema must be a DatasetSchema instance.")
         if not isinstance(self.context, ProcessingContext):

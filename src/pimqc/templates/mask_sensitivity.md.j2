@@ -1,0 +1,19 @@
+{% set scan = asset_manifest.mask_sensitivity -%}
+AUTO scored **{{ scan.scored }} of {{ scan.runs }}** artificial holdout scenarios on this input.{% if scan.winners %} Selected methods and counts were **{{ scan.winners }}**.{% endif %} Each candidate within a scenario used the same measured cells for evaluation. Higher mask ratios leave fewer measured cells for training.
+
+{% if scan.get('source_resolved') %}
+Each seed uses the production reconstruction metric. Final predictions, including fallback, are compared with all withheld measurements on the log2(1 + intensity) scale. Dividing RMSE by the withheld truth range gives NRMSE. The dashboard averages these seed-level NRMSEs and their paired percentage improvements over Median. A dash indicates an unavailable full-mask comparison. The recovery table also gives pooled log-scale RMSE and source counts. Per-seed candidate diagnostics count features with lower original-intensity RMSE than Median and identify the largest fold error in 1 + intensity.
+{% else %}
+Holdout is the fraction of eligible measured cells temporarily hidden. Paired seeds have scores for at least two eligible methods. Score leads use the first and second eligible methods in each seed.
+{% endif %}
+
+{% if scan.get('figure') %}
+![Imputation mask sensitivity on repeated measured holdouts.]({{ scan.figure }}){.full-width-image}
+
+{% endif %}
+{% for item in scan.get('tables', []) %}
+Table: {{ item.caption }}
+
+{{ item.markdown }}
+
+{% endfor %}

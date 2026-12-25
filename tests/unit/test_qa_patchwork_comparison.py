@@ -3,17 +3,17 @@
 from dataclasses import replace
 
 import matplotlib.pyplot as plt
-from matplotlib.legend import Legend
 import numpy as np
 import pytest
+from matplotlib.legend import Legend
 
 from pimqc import QualityAssessor
 from pimqc.core import MetaboDataset
 from pimqc.plotting.assessment import (
-    plot_assessment_comparison,
     AssessmentPlotter,
+    plot_assessment_comparison,
 )
-from test_saved_diagnostics import _dataset
+from tests.plot_fixtures import diagnostic_dataset as _dataset
 
 
 @pytest.fixture(scope="module")

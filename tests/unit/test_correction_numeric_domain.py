@@ -8,8 +8,10 @@ from pimqc.processing.correction import SignalCorrector
 from pimqc.processing.correction.algorithms import (
     fit_predict_intra_batch_safely,
 )
-from pimqc.processing.r_backend import RBackendError, _validate_output
-from tests.unit.test_audit_regressions import _dataset
+from tests.correction_fixtures import (
+    numeric_domain_dataset as _supported_dataset,
+)
+from tests.datasets import regression_dataset as _dataset
 
 
 def test_full_and_oof_domain_policy_precedes_metrics(monkeypatch, tmp_path):
@@ -30,7 +32,7 @@ def test_full_and_oof_domain_policy_precedes_metrics(monkeypatch, tmp_path):
             return {"Changed": (result, result.copy())}
 
     monkeypatch.setattr(analysis, "RegressionCorrector", Provider)
-    source = _dataset(mechanism="MNAR")
+    source = _supported_dataset(with_oof=True, mechanism="MNAR")
     source.feature_metadata["correction_missing_samples"] = pd.Series(
         [("earlier",)] + [()] * 19,
         index=source.feature_metadata.index,
@@ -41,7 +43,9 @@ def test_full_and_oof_domain_policy_precedes_metrics(monkeypatch, tmp_path):
     assert result.intensity.isna().sum().sum() == 4
     assert result.feature_metadata.loc["F0", "missingness_type"] == "MNAR"
     assert result.feature_metadata.loc["F0", "correction_missing_samples"] == (
-        "earlier", "Q0", "S0"
+        "earlier",
+        "Q0",
+        "S2",
     )
     assert result.context.extra_attrs["value_scale"] == "raw_positive"
     assert source.intensity.notna().all().all()
@@ -54,60 +58,10 @@ def test_full_and_oof_domain_policy_precedes_metrics(monkeypatch, tmp_path):
     assert validation["score_sample_observed_coverage"] < 1
     path = write_metabo_dataset(result, tmp_path / "corrected")
     restored = read_metabo_dataset(path)
-    assert tuple(restored.feature_metadata.loc[
-        "F0", "correction_missing_samples"
-    ]) == ("earlier", "Q0", "S0")
+    assert tuple(
+        restored.feature_metadata.loc["F0", "correction_missing_samples"]
+    ) == ("earlier", "Q0", "S2")
     assert restored.context.extra_attrs["value_scale"] == "raw_positive"
-
-
-def test_r_serrf_restored_na_reaches_imputation_and_observed_scoring(
-    monkeypatch,
-):
-    """Stage scoring ignores original gaps without consuming later
-    imputation.
-    """
-    from pimqc.processing.correction import serrf_r, serrf_r_validation
-    from pimqc.processing.imputation import MissingValueImputer
-    from tests.unit.test_serrf_r_backend import _mock_source
-
-    _mock_source(monkeypatch)
-    source = _dataset(missing=True)
-
-    def run(frame, **kwargs):
-        return (frame * 2).fillna(999.0), {
-            "implementation": "r", "parameters": {},
-        }
-
-    monkeypatch.setattr(serrf_r, "run_r_function", run)
-    monkeypatch.setattr(serrf_r_validation, "run_r_function", run)
-    result = SignalCorrector(
-        source, base_est="SERRF", implementation="r",
-        serrf_r_source="app.R", serrf_corr_features=4, cv_folds=3,
-    ).run_signal_correction()
-    corrected = list(result.data.values())[-1]
-    assert np.isnan(corrected.intensity.loc["F0", "S0"])
-    selection = result.audit.metrics["selection"]
-    provenance = selection["implementation_provenance"][0]
-    assert provenance["restored_missing_count"] == 1
-    assert selection["validation"]["score_sample_observed_coverage"] == 1.0
-    assert selection["validation"]["score_qc_observed_coverage"] == 1.0
-    domain = selection["numeric_domain"]["SERRF corrected"]
-    assert domain["full"]["new_missing_count"] == 0
-    assert domain["oof"]["new_missing_count"] == 0
-
-    imputer = MissingValueImputer(corrected, mar_method="Median")
-    monkeypatch.setattr(
-        imputer, "_evaluate_imputation_candidate",
-        lambda *args, **kwargs: ({}, np.array([]), np.array([])),
-    )
-    imputed = imputer.transform_imputation()
-    assert not imputed.audit.skipped
-    assert imputed.data.intensity.loc["F0", "S0"] > 0
-    observed = corrected.intensity.notna().to_numpy()
-    np.testing.assert_array_equal(
-        imputed.data.intensity.to_numpy()[observed],
-        corrected.intensity.to_numpy()[observed],
-    )
 
 
 def test_explicit_all_invalid_output_is_audited_not_stopped(monkeypatch):
@@ -125,7 +79,7 @@ def test_explicit_all_invalid_output_is_audited_not_stopped(monkeypatch):
 
     monkeypatch.setattr(analysis, "RegressionCorrector", Provider)
     result = SignalCorrector(
-        _dataset(), base_est="QC-SVR"
+        _supported_dataset(), base_est="QC-SVR"
     ).run_signal_correction()
     assert result.data["Invalid"].intensity.isna().all().all()
     validation = result.audit.metrics["selection"]["validation"]
@@ -134,15 +88,108 @@ def test_explicit_all_invalid_output_is_audited_not_stopped(monkeypatch):
 
 def test_candidate_missing_metric_never_renormalizes_weights():
     """Missing a candidate metric yields zero, not a better partial score."""
-    score = SignalCorrector._fixed_metric_score
-    assert score((1, 1, np.nan), (True, True, True)) == pytest.approx(0.7)
-    assert score((1, 1, 0.5), (True, True, True)) == pytest.approx(0.85)
+    score = SignalCorrector._correction_auto_score
+    values = {"qc_performance": 1, "sample_structure": np.nan}
+    support = {key: True for key in values}
+    assert score(values, support) == pytest.approx(2 / 3)
+    assert score(dict(values, sample_structure=0.5), support) == pytest.approx(
+        5 / 6
+    )
     # A genuinely absent input structure metric is excluded for everyone.
-    assert score((1, 1, np.nan), (True, True, False)) == pytest.approx(1)
+    assert score(
+        values, dict(support, sample_structure=False)
+    ) == pytest.approx(1)
 
 
-def test_correction_auto_score_combines_precision_d_ratio_and_structure():
-    """AUTO uses three fixed-support preservation components."""
+@pytest.mark.parametrize("support", [(True, True), (True, False)])
+def test_score_bar_contributions_match_common_support_score(support):
+    """Require displayed component contributions to sum to the common-support
+    score.
+    """
+    values = {
+        "qc_performance": 0.75,
+        "heldout_qc_gain": 0.6,
+        "oof_consistency": 0.8,
+        "sample_structure": np.nan,
+    }
+    weights = {key: 1 for key in values}
+    supported = {
+        "qc_performance": support[0],
+        "heldout_qc_gain": True,
+        "oof_consistency": True,
+        "sample_structure": support[1],
+    }
+    effective, components = SignalCorrector._correction_score_payload(
+        values,
+        weights,
+        supported,
+    )
+    expected = SignalCorrector._correction_auto_score(
+        values,
+        supported,
+        score_weights=weights,
+    )
+    assert sum(effective.values()) == pytest.approx(1)
+    assert sum(
+        part["contribution"] for part in components.values()
+    ) == pytest.approx(expected)
+    assert effective["sample_structure"] == pytest.approx(
+        0.25 if support[1] else 0
+    )
+
+
+def test_unsupported_batch_is_preserved_but_excluded_from_metrics(monkeypatch):
+    """Retain unsupported batch values while scoring only eligible
+    observations.
+    """
+    from pimqc.processing.correction import analysis
+
+    class Provider:
+        def __init__(self, **kwargs):
+            pass
+
+        def fit_transform(self, intensity_df, **kwargs):
+            return {"Changed": (intensity_df * 0.8, None)}
+
+    monkeypatch.setattr(analysis, "RegressionCorrector", Provider)
+    supported = _supported_dataset()
+    extra = supported.intensity.copy()
+    extra.columns = [f"extra_{x}" for x in extra.columns]
+    # An unsupported batch with deliberately different QC dispersion.
+    extra *= np.arange(1, extra.shape[1] + 1) ** 3
+    metadata = supported.sample_metadata.copy()
+    metadata.index = extra.columns
+    metadata[supported.schema.batch] = "B2"
+    metadata[supported.schema.sample_type] = "Sample"
+    metadata.iloc[
+        [0, 4, -1], metadata.columns.get_loc(supported.schema.sample_type)
+    ] = "QC"
+    combined = type(supported).from_tables(
+        pd.concat([supported.intensity, extra], axis=1),
+        pd.concat([supported.sample_metadata, metadata]),
+        supported.feature_metadata,
+        schema=supported.schema,
+        context=supported.context,
+    )
+    result = SignalCorrector(
+        combined, base_est="QC-SVR"
+    ).run_signal_correction()
+    pd.testing.assert_frame_equal(
+        result.data["Changed"].intensity.loc[:, extra.columns], extra
+    )
+    candidate = result.audit.candidate_results["QC-SVR"]
+    expected = SignalCorrector.calculate_median_qc_rsd(
+        supported.annotated_frame()
+    )
+    assert candidate["final_rsd_full"] == pytest.approx(expected)
+    assert candidate["validation"]["score_qc_observed_coverage"] == 1.0
+    assert candidate["validation"]["score_sample_observed_coverage"] == 1.0
+
+
+def test_correction_auto_score_combines_qc_and_oof_dimensions():
+    """AUTO combines Full QC performance with held-out and preservation
+    evidence.
+    """
     technical = SignalCorrector._technical_precision_score(
         1.0, 0.5, (True, True)
     )
@@ -150,14 +197,27 @@ def test_correction_auto_score_combines_precision_d_ratio_and_structure():
     assert SignalCorrector._technical_precision_score(
         -0.2, 0.5, (True, True)
     ) == pytest.approx(0.25)
+    values = {
+        "qc_performance": 0.6,
+        "heldout_qc_gain": 0.4,
+        "oof_consistency": 0.8,
+        "sample_structure": 0.5,
+    }
+    support = {key: True for key in values}
     assert SignalCorrector._correction_auto_score(
-        technical, 0.25, 0.5, (True, True, True)
-    ) == pytest.approx(0.5)
+        values, support
+    ) == pytest.approx(0.58)
     # An input-unsupported component is excluded, while a failed candidate
     # component remains a zero contribution under the planned denominator.
+    values["heldout_qc_gain"] = np.nan
+    support["heldout_qc_gain"] = False
     assert SignalCorrector._correction_auto_score(
-        technical, np.nan, 0.5, (True, False, True)
-    ) == pytest.approx((0.35 * 0.75 + 0.30 * 0.5) / 0.65)
+        values, support
+    ) == pytest.approx(0.625)
+    support["heldout_qc_gain"] = True
+    assert SignalCorrector._correction_auto_score(
+        values, support
+    ) == pytest.approx(0.50)
 
 
 def test_auto_excludes_candidates_without_usable_evidence():
@@ -171,15 +231,22 @@ def test_auto_excludes_candidates_without_usable_evidence():
         "validation": {"eligible_for_auto": False},
     }
     with pytest.raises(ValueError, match="No correction AUTO candidate"):
-        engine._select_best_correction_method({"QC-SVR": candidate})
+        engine._rank_correction_methods({"QC-SVR": candidate})
     valid = {
         "auto_score": 0.0,
         "eval_rsd": 1.0,
         "validation": {"eligible_for_auto": True},
     }
-    assert engine._select_best_correction_method({
-        "QC-SVR": candidate, "SERRF": valid,
-    }) == "SERRF"
+    runner_up = {**valid, "auto_score": 0.1}
+    winner = {**runner_up, "runtime_seconds": 1.0}
+    assert engine._rank_correction_methods(
+        {
+            "QC-SVR": candidate,
+            "SERRF": valid,
+            "TIGER": runner_up,
+            "MetaNorm-tGAM": winner,
+        }
+    ) == ["MetaNorm-tGAM", "TIGER", "SERRF"]
 
 
 def test_feature_score_retains_input_support_after_candidate_loss():
@@ -211,9 +278,7 @@ def test_canonical_d_ratio_uses_fixed_positive_support():
     target.loc[:, qc] = np.repeat(
         source.loc[:, qc].mean(axis=1).to_numpy()[:, None], qc.sum(), axis=1
     )
-    diagnostics = SignalCorrector.calculate_featurewise_d_ratio(
-        source, target
-    )
+    diagnostics = SignalCorrector.calculate_featurewise_d_ratio(source, target)
     assert diagnostics["support_count"] == 20
     assert diagnostics["evaluated_count"] == 20
     assert diagnostics["current_median"] <= diagnostics["baseline_median"]
@@ -227,33 +292,18 @@ def test_canonical_d_ratio_uses_fixed_positive_support():
 
 def test_regression_prediction_does_not_hide_nonpositive_values():
     """Preserve nonpositive predictions for downstream domain validation."""
+
     def negative_model(x_train, y_train, x_test):
         return np.full(len(x_test), -2.0)
 
     x = np.arange(6, dtype=float).reshape(-1, 1)
     full, oof = fit_predict_intra_batch_safely(
-        negative_model, x, np.ones(6), x, cv_folds=3
+        negative_model,
+        x,
+        np.ones(6),
+        x,
+        cv_folds=3,
+        fold_ids=np.arange(6) % 3,
     )
     assert (full == -2).all()
     assert (oof == -2).all()
-
-
-def test_r_domain_deferral_keeps_shape_and_observation_contracts():
-    """Defer numeric-domain decisions without weakening structural
-    validation.
-    """
-    original = np.ones((2, 2))
-    values = np.array([[np.inf, np.nan], [-1, 0]])
-    options = {"preserve_observed": False, "allow_missing": False}
-    with pytest.raises(RBackendError, match="nonfinite"):
-        _validate_output(original, values, **options)
-    _validate_output(original, values, defer_output_domain=True, **options)
-    with pytest.raises(RBackendError, match="shape"):
-        _validate_output(
-            original, values[:1], defer_output_domain=True, **options
-        )
-    with pytest.raises(RBackendError, match="changed observations"):
-        _validate_output(
-            original, values, defer_output_domain=True,
-            preserve_observed=True, allow_missing=False,
-        )

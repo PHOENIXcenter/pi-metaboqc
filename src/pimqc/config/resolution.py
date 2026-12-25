@@ -12,7 +12,11 @@ from collections.abc import Mapping
 
 from pydantic import ValidationError
 
-from .schema import PipelineConfig, normalize_imputation_route_options
+from .schema import (
+    PipelineConfig,
+    normalize_imputation_route_options,
+    normalize_spline_options,
+)
 
 
 _PIPELINE_SECTION_NAMES = frozenset(PipelineConfig.model_fields)
@@ -59,12 +63,24 @@ def resolve_stage_config(
                     f"Pipeline section '{section_name}' must be a mapping."
                 )
             resolved.update(section)
+        if section_name in {
+            "SignalCorrector",
+            "MissingValueImputer",
+            "DataNormalizer",
+        }:
+            # Retain the requested experiment settings as provenance. The
+            # pipeline or a notebook schedules the experiment after fitting.
+            resolved["weight_sensitivity"] = dict(
+                normalized_params.get("WeightSensitivity", {})
+            )
 
     if explicit_overrides is not None:
         if section_name == "MissingValueImputer":
             explicit_overrides = normalize_imputation_route_options(
                 explicit_overrides
             )
+        elif section_name == "SignalCorrector":
+            explicit_overrides = normalize_spline_options(explicit_overrides)
         resolved.update(
             {
                 key: value

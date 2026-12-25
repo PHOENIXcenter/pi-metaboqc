@@ -6,6 +6,8 @@ score renderers; dashboard composition remains in ``dashboards.py``.
 
 from __future__ import annotations
 
+import textwrap
+
 import matplotlib.pyplot as plt
 import pandas as pd
 from loguru import logger
@@ -19,13 +21,25 @@ from ..components import (
     ScorecardMetricSpec,
 )
 from ...processing.normalization.methods import NORMALIZATION_METHODS
+from ...statistics.weights import effective_score_weights
 
 
 class NormalizationScorecardMixin:
     """Render normalization candidate scores and preservation metrics."""
 
-    @staticmethod
-    def _normalization_score_component_style() -> tuple[
+    def _normalization_component_weights(self):
+        """Use the saved run's shared component support for weighted bars."""
+        weights = self.payload.score_component_weights
+        card = self.payload.selection.get("scorecard") or {}
+        supported = card.get("supported_components")
+        if not weights:
+            return {}
+        # Older plot payloads may store ratios (e.g. 3:3:2:2) directly.
+        return effective_score_weights(weights, supported_components=supported)
+
+    def _normalization_score_component_style(
+        self, candidates=None
+    ) -> tuple[
         list[str],
         dict[str, str],
         dict[str, str],
@@ -43,6 +57,18 @@ class NormalizationScorecardMixin:
             "qc_structure_change_score": "QC structure distance change",
             "sample_structure_score": "Sample structure preservation",
         }
+        if candidates is None:
+            candidates = self.payload.selection.get("candidate_results")
+        if (
+            self.payload.selection.get("qc_rle_reference")
+            == "heldout_same_material"
+            or "heldout_qc_rle_center_offset_after" in pd.DataFrame(candidates)
+        ):
+            label_map.update(
+                rle_alignment_change_score="Held-out QC alignment",
+                variance_stabilization_score="QC repeatability",
+                qc_structure_change_score="QC compactness",
+            )
         color_map = {
             "rle_alignment_change_score": pu.get_equivalent_hex(
                 pu.PRIMARY_ACCENT_COLOR, alpha=1.0
@@ -68,7 +94,7 @@ class NormalizationScorecardMixin:
         """Plot Auto normalization weighted score components as stacked bars."""
         if auto_summary is None:
             auto_summary = self.payload.selection.get("candidate_results")
-        if not auto_summary:
+        if auto_summary is None or len(auto_summary) == 0:
             return None
 
         try:
@@ -77,52 +103,45 @@ class NormalizationScorecardMixin:
             logger.warning(f"Skipping Auto normalization stacked bar plot: {e}")
             return None
 
-        summary_df = pd.DataFrame(auto_summary).copy()
-        if summary_df.empty:
-            return None
-
         score_cols, label_map, color_map = (
-            self._normalization_score_component_style()
+            self._normalization_score_component_style(auto_summary)
         )
-        contribution_weights = self.payload.score_component_weights
-        for col in ["overall_score", *score_cols]:
-            summary_df[col] = pd.to_numeric(summary_df[col], errors="coerce")
-
-        plot_df = summary_df.copy()
-        plot_df["status"] = plot_df["status"].fillna("failed")
+        contribution_weights = self._normalization_component_weights()
+        plot_df = self._normalization_candidate_frame(auto_summary)
         scoreable_mask = (
             plot_df["status"].eq("ok") & plot_df["overall_score"].notna()
         )
         if not scoreable_mask.any():
             return None
 
-        plot_df["_sort_score"] = plot_df["overall_score"].fillna(-1.0)
-        plot_df = plot_df.sort_values(
-            by=["_sort_score", "method"], ascending=[False, True]
-        ).reset_index(drop=True)
-
-        plot_df["label"] = plot_df["method"].map(
-            NORMALIZATION_METHODS.display_name
-        )
-        renderer = CandidateScoreRenderer(
-            [
-                ScoreComponentSpec(
-                    column=column,
-                    label=label_map[column],
-                    color=color_map[column],
-                    weight=contribution_weights[column],
-                    annotation_threshold=0.09,
-                )
-                for column in score_cols
-            ]
-        )
+        components = [
+            ScoreComponentSpec(
+                column=column,
+                label=label_map[column],
+                color=color_map[column],
+                weight=contribution_weights[column],
+                annotation_threshold=0.09,
+            )
+            for column in score_cols
+            if contribution_weights.get(column, 0.0) > 0.0
+        ]
+        if not components:
+            return None
+        saved_card = self.payload.selection.get("scorecard") or {}
+        has_shared_support = "supported_components" in saved_card
+        if has_shared_support:
+            for spec in components:
+                # The current rule assigns zero to candidate-specific missing
+                # scores.
+                plot_df[spec.column] = plot_df[spec.column].fillna(0.0)
+        renderer = CandidateScoreRenderer(components)
         ax = pw.Brick(figsize=figsize, label="auto_norm_stacked_bar")
         renderer.render(
             ax,
             plot_df,
             total_column="overall_score",
             status_column="status",
-            scale_to_total=True,
+            scale_to_total=not has_shared_support,
             bar_height=0.62,
         )
 
@@ -142,10 +161,65 @@ class NormalizationScorecardMixin:
 
         self._apply_standard_format(
             ax=ax,
-            title="Auto Normalization Method Selection",
-            xlabel="Weighted contribution to overall score",
+            title="Normalization score contributions",
+            xlabel="Weighted contribution to AUTO score",
             append_stage=False,
         )
+        return ax
+
+    def _normalization_candidate_frame(self, auto_summary):
+        frame = pd.DataFrame(auto_summary).copy()
+        columns, _, _ = self._normalization_score_component_style()
+        for key in ["overall_score", *columns]:
+            frame[key] = pd.to_numeric(frame.get(key), errors="coerce")
+        frame["status"] = frame["status"].fillna("failed")
+        frame.loc[~frame["status"].eq("ok"), ["overall_score", *columns]] = (
+            float("nan")
+        )
+        frame["label"] = frame["method"].map(NORMALIZATION_METHODS.display_name)
+        reference_mask = frame.get(
+            "benchmark_role", pd.Series(index=frame.index, dtype=object)
+        ).eq("reference")
+        frame.loc[reference_mask, "label"] += " (reference)"
+        return frame.sort_values(
+            ["overall_score", "method"], ascending=[False, True]
+        ).reset_index(drop=True)
+
+    def plot_normalization_component_scorecard(self, auto_summary, ax):
+        """Show the same top-level inputs as the weighted contribution bars."""
+        frame = self._normalization_candidate_frame(auto_summary)
+        _, labels, colors = self._normalization_score_component_style(frame)
+        supported = (self.payload.selection.get("scorecard") or {}).get(
+            "supported_components", labels
+        )
+        specs = [
+            ScorecardMetricSpec(
+                key,
+                textwrap.fill(label, width=10, break_long_words=False),
+                formatter=lambda value: f"{value:.3f}",
+                color=colors[key],
+            )
+            for key, label in labels.items()
+            if key in supported
+        ]
+        if not specs or frame.empty:
+            ax.axis("off")
+            return ax
+        MetricScorecardRenderer(specs).render(ax, frame)
+        pivot_label = (
+            r"QC scores of 0.500 match Robust $\log_2$"
+            if labels["rle_alignment_change_score"] == "Held-out QC alignment"
+            and any(spec.column != "sample_structure_score" for spec in specs)
+            else ""
+        )
+        self._apply_standard_format(
+            ax,
+            title="Component scores",
+            xlabel=pivot_label,
+            ylabel="",
+            append_stage=False,
+        )
+        ax.tick_params(axis="both", length=0)
         return ax
 
     def plot_normalization_preservation_scorecard(
@@ -203,6 +277,10 @@ class NormalizationScorecardMixin:
         score_df["label"] = score_df["method"].map(
             NORMALIZATION_METHODS.display_name
         )
+        reference_mask = score_df.get(
+            "benchmark_role", pd.Series(index=score_df.index, dtype=object)
+        ).eq("reference")
+        score_df.loc[reference_mask, "label"] += " (reference)"
         MetricScorecardRenderer(
             [
                 ScorecardMetricSpec(column, label)
