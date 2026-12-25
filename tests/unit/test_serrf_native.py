@@ -262,7 +262,8 @@ def test_repairs_do_not_read_held_out_qc_values():
     invariant.
     """
     data, batches, qc, orders = _data()
-    values = data.T.to_numpy()
+    values = data.T.to_numpy(copy=True)
+    assert values.flags.writeable
     training = qc.copy()
     training[np.flatnonzero(qc)[0]] = False
     fit = training | ~qc

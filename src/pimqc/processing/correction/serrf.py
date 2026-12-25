@@ -123,7 +123,9 @@ class SERRFCorrector:
         """Pairwise Spearman correlation on positive finite observations."""
         clean = np.where(np.isfinite(values), values, np.nan)
         frame = pd.DataFrame(clean)
-        corr = frame.corr(method="spearman", min_periods=3).to_numpy()
+        # pandas 3.0 may expose the correlation buffer as read-only. The
+        # missing-predictor policy below updates rows and columns in place.
+        corr = frame.corr(method="spearman", min_periods=3).to_numpy(copy=True)
         # R cor(..., use="everything") propagates a missing predictor's
         # correlations. order() nevertheless retains these variables last.
         missing = ~np.isfinite(clean).all(axis=0)

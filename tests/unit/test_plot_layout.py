@@ -8,6 +8,21 @@ from pimqc.plotting import annotation_layout as al
 from pimqc.plotting import plot_utils as pu
 
 
+def test_resolve_data_arrays_omits_arrays_without_finite_points() -> None:
+    """Ignore empty and all-nonfinite arrays used for axis expansion."""
+    fig, ax = plt.subplots()
+    empty = np.empty((0, 2))
+    nonfinite = np.array([[np.nan, np.nan], [np.inf, 1.0]])
+    finite = np.array([[1.0, 2.0], [np.nan, 3.0]])
+
+    resolved = al._resolve_data_arrays(ax, [empty, nonfinite, finite])
+
+    assert len(resolved) == 1
+    np.testing.assert_array_equal(resolved[0], [[1.0, 2.0]])
+    assert al._resolve_data_arrays(ax, [empty, nonfinite]) == []
+    plt.close(fig)
+
+
 def test_auto_annotation_accounts_for_in_axes_legend() -> None:
     """An in-axes legend is reported and does not cover the note."""
     fig, ax = plt.subplots()

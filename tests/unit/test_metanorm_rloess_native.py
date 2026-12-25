@@ -2,6 +2,7 @@
 
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -147,16 +148,46 @@ def test_rloess_integer_boundary_matches_reference_neighbour_count():
 
 
 @pytest.mark.parametrize(("n_qc", "seed"), [(6, 0), (7, 1), (8, 5)])
-def test_rloess_sparse_gcv_retries_on_supported_training_interval(n_qc, seed):
-    """A small trial window need not make an entire fold unavailable."""
+def test_rloess_sparse_gcv_returns_supported_training_fit(n_qc, seed):
+    """Sparse QC fits stay supported regardless of optimizer search path."""
     x = np.arange(n_qc, dtype=float)
     y = np.random.default_rng(seed).normal(size=n_qc)
     model = RLOESSModel().fit(x, y)
-    assert model.restricted_search_
     assert 5 <= model.neighbours_ <= n_qc
     assert model.model_.has_support and np.isfinite(model.gcv_)
     assert np.isfinite(model.predict(x)).all()
     assert np.isnan(model.predict(np.array([-1.0, float(n_qc)]))).all()
+
+
+def test_rloess_gcv_retries_when_unrestricted_optimum_is_unsupported(
+    monkeypatch,
+):
+    """Retry the supported span interval after an undersized trial window."""
+    calls = []
+
+    def select_span(objective, *, bounds, method, options):
+        # The first optimum maps to two neighbours. The restricted search then
+        # evaluates a six-neighbour fit with full support and residual df.
+        span = 0.30 if not calls else 0.75
+        value = objective(span)
+        calls.append((bounds, span, value))
+        return SimpleNamespace(success=True, x=span, fun=value)
+
+    monkeypatch.setattr(
+        "pimqc.processing.correction.rloess.minimize_scalar", select_span
+    )
+    x = np.arange(8, dtype=float)
+    y = np.random.default_rng(5).normal(size=x.size)
+    model = RLOESSModel().fit(x, y)
+
+    assert len(calls) == 2
+    assert calls[0][1] == 0.30 and calls[0][2] == np.finfo(float).max
+    assert calls[1][0] == (0.625, 0.95)
+    assert calls[1][1] == 0.75 and np.isfinite(calls[1][2])
+    assert model.restricted_search_
+    assert model.neighbours_ == 6
+    assert model.model_.has_support and np.isfinite(model.gcv_)
+    assert np.isfinite(model.predict(x)).all()
 
 
 def test_rloess_supports_rank_deficient_metanorm_reference_window():

@@ -689,7 +689,7 @@ class AssessmentHeatmapMixin:
             raw_x_labels,
             figure=current_ax.figure,
             max_width_pixels=max(
-                64.0, ax_w * current_ax.figure.dpi / max(n_batches, 1) * 1.15
+                40.0, ax_w * current_ax.figure.dpi / max(n_batches, 1) * 1.15
             ),
             fontsize=x_tick_size,
         )

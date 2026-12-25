@@ -520,7 +520,9 @@ class MetanormRLOESSCorrector:
         # Correct for targets removed only from the worker's query domain.
         # The original input still defines Full centering; held-out validation
         # instead excludes held-out QC values and Blank intensities.
-        corrected_log_values = corrected_log.to_numpy(dtype=float)
+        # pandas 3.0 may return a read-only frame buffer. Restoring the
+        # worker mean below updates this array in place.
+        corrected_log_values = corrected_log.to_numpy(dtype=float, copy=True)
         reference_log = (
             np.log2(values[:, ~blank_all & ~heldout])
             if heldout.any()

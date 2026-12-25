@@ -1040,7 +1040,7 @@ class BasePlotter:
         for _ in range(12):
             figure = dashboard.savefig()
             figure.canvas.draw()
-            extent = figure.get_tightbbox(figure.canvas.get_renderer())
+            extent = figure.get_tightbbox(pu._figure_renderer(figure))
             error = target - 2 * padding - extent.width
             if abs(error) < 0.002:
                 break
@@ -1073,7 +1073,7 @@ class BasePlotter:
             cls._finalize_article_dashboard(dashboard)
             figure = dashboard.savefig()
             figure.canvas.draw()
-            extent = figure.get_tightbbox(figure.canvas.get_renderer())
+            extent = figure.get_tightbbox(pu._figure_renderer(figure))
             padding = pu.ARTICLE_EXPORT_PAD_IN
             if extent.width > target:
                 raise ValueError(

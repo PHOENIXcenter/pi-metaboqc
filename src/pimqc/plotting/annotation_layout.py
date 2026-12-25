@@ -849,11 +849,18 @@ def _resolve_data_arrays(
                 continue
             if x_values.size == y_values.size and x_values.size:
                 arrays.append(np.column_stack((x_values, y_values)))
-    return [
-        values[np.all(np.isfinite(values[:, :2]), axis=1), :2]
-        for values in arrays
-        if values.ndim == 2 and values.shape[1] >= 2 and values.size
-    ]
+    finite_arrays: list[np.ndarray] = []
+    for values in arrays:
+        if values.ndim != 2 or values.shape[1] < 2 or not values.size:
+            continue
+        finite = values[np.all(np.isfinite(values[:, :2]), axis=1), :2]
+        # An all-NaN or fully masked collection contains no data-space extent.
+        # Keeping its (0, 2) result makes the caller treat the list as usable,
+        # then nanmin/nanmax fail after vstack. Empty arrays must be omitted so
+        # axis expansion can use the axes' existing data limits instead.
+        if finite.size:
+            finite_arrays.append(finite)
+    return finite_arrays
 
 
 def _expand_axis_for_annotation(

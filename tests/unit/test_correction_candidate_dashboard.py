@@ -661,7 +661,7 @@ def test_candidate_boxes_share_method_labels_without_count_columns(
     assert not d_ratio.get_yticklabels()
     assert not rsd.texts and not d_ratio.texts
     assert plotter.resolve_dashboard_display_width(dashboard) in {"40%", "60%"}
-    renderer = rsd.figure.canvas.get_renderer()
+    renderer = pu._figure_renderer(rsd.figure)
     extents = [label.get_window_extent(renderer) for label in labels]
     assert all(
         upper.y0 > lower.y1 for upper, lower in zip(extents, extents[1:])
